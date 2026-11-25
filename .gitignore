@@ -12,6 +12,9 @@ node_modules/
 .DS_Store
 *.tmp
 
+# 构建产物（bun build --compile）
+dist/
+
 # 测试产物
 /output/
 /test-output/

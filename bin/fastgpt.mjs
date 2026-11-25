@@ -22,8 +22,25 @@ import { buildSnapshot, diffSnapshot } from '../lib/dsl-snapshot.mjs';
 import { compareRuleset, calibrateRuleset, DIAGNOSTIC_CODES } from '../lib/ruleset.mjs';
 import { DEFECTS, localJudge, remoteJudge, reconcile } from '../lib/wf-diff.mjs';
 import { readImportManifest, loadDatasetRoutes, prepareImportJobs, executeTaggedImport, normalizeImportPath, resolveDatasetId, selectManifestRecordsForRoot, applyImportDatasetId, resolveImportStatePath } from '../lib/import-tagged.mjs';
+import { ensureProxyBypass, loopbackBypassed } from '../lib/net-env.mjs';
 
 const out = o => console.log(JSON.stringify(o, null, 2));
+
+/**
+ * 版本号：源码模式读 package.json；打成单文件后文件系统里没有它（Bun 的 /$bunfs）
+ * → 退到编译期内联的 json import，再不行给占位值，不能因此崩掉 doctor。
+ */
+const PKG_VERSION = await (async () => {
+  try {
+    const { default: pkg } = await import('../package.json', { with: { type: 'json' } });
+    if (pkg?.version) return pkg.version;
+  } catch { /* Node 18 不支持 import attributes，走下面的 fs 读 */ }
+  try {
+    return JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version;
+  } catch {
+    return '0.0.0-compiled';   // 单文件编译且未内联时的兜底：宁可显示占位值也不能抛 ENOENT
+  }
+})();
 
 // 画布校验指纹：只取影响渲染的结构（节点类型/输入项 key 与类型/modelId/连线/应用配置），
 // 排除 prompt 等文本内容 —— 改提示词不该触发 9 秒的画布重校验。
@@ -1650,7 +1667,7 @@ const commands = {
       checks,
       ...(blockers.length ? { next: blockers[0].fix } : {}),
       ...(!base ? { presets: Object.entries(BASE_PRESETS).map(([k, v]) => ({ preset: k, label: v.label, base: v.base })) } : {}),
-      version: JSON.parse(fs.readFileSync(new URL('../package.json', import.meta.url), 'utf8')).version
+      version: PKG_VERSION
     });
   },
 
@@ -2356,7 +2373,7 @@ const commands = {
         },
         nextCommand: hints.length
           ? `fastgpt wf lint <file> --fix fixed.json && fastgpt wf build fixed.json`
-          : `fastgpt wf get ${appId} > wf.json   # 对照 SKILL.md 红线三逐条核`,
+          : `fastgpt wf get ${appId} > wf.json   # 对照 SKILL.md「前端不认的写法」逐条核`,
       });
     }
 
@@ -2724,7 +2741,7 @@ const commands = {
         if (!ui.ok) {
           await stop('ui', '画布渲染不出来（部署成功但前端报错/空白）', {
             nodesFound: ui.nodesFound, errors: ui.errors, sample: ui.sample,
-            hint: '对照 SKILL.md「红线三：前端不认的写法」；确认 chatConfig.fileSelectConfig 等应用级配置'
+            hint: '对照 SKILL.md「前端不认的写法」；确认 chatConfig.fileSelectConfig 等应用级配置'
           });
         }
       }

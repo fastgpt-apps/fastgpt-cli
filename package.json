@@ -16,7 +16,8 @@
     "tests",
     "SKILL.md",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "tools"
   ],
   "keywords": [
     "fastgpt",
@@ -36,9 +37,11 @@
     "url": "https://github.com/fastgpt-apps/fastgpt-cli/issues"
   },
   "scripts": {
-    "test": "node tests/smoke.mjs && node --test tests/import-tagged.test.mjs",
+    "test": "node tests/smoke.mjs && node --test tests/*.test.mjs",
     "test:validate": "node bin/fastgpt.mjs wf validate examples/dsl-contract-review.json",
-    "test:all": "npm test && npm run test:validate"
+    "test:all": "npm test && npm run test:validate",
+    "gen:catalog": "node tools/gen-node-catalog.mjs",
+    "build:bin": "bun build --compile --minify bin/fastgpt.mjs --outfile dist/fastgpt"
   },
   "dependencies": {
     "exceljs": "4.4.0"
