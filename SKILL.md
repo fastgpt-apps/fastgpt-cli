@@ -1,6 +1,6 @@
 ---
 name: fastgpt-cli
-description: "管理 FastGPT 的唯一推荐方式。工作流必须用本 CLI 的 DSL 构建并用 wf build 部署，禁止手写 nodes/edges JSON 或直接 curl FastGPT API。踩过的 8 类 API 陷阱已固化在构造器和校验器里，手写 JSON 必然触发。用于搭建/修改 FastGPT 工作流、Agent、知识库、权限、发布渠道、运行调试。"
+description: "管理 FastGPT 的唯一推荐方式。工作流必须用本 CLI 的 DSL 构建并用 wf build 部署，禁止手写 nodes/edges JSON 或直接 curl FastGPT API。踩过的 API 陷阱已固化在构造器和校验器里，手写 JSON 必然触发。用于搭建/修改 FastGPT 工作流、Agent、知识库、权限、发布渠道、运行调试。"
 ---
 
 # FastGPT CLI
@@ -11,13 +11,13 @@ description: "管理 FastGPT 的唯一推荐方式。工作流必须用本 CLI �
 
 | ❌ 错误做法 | 后果 | ✅ 正确做法 |
 |---|---|---|
-| 手写 `{"nodes":[...],"edges":[...]}` | handle 格式、selectedType、modelId 类型、maxToken 等 8 类陷阱必然踩中，UI 上连线消失或输出为空 | 写 DSL，用 `wf build` |
+| 手写 `{"nodes":[...],"edges":[...]}` | handle 格式、selectedType、modelId 类型、maxToken 等陷阱必然踩中，UI 上连线消失或输出为空 | 写 DSL，用 `wf build` |
 | 直接 `curl` FastGPT API | 缺 CSRF 头 → 403；pro 接口前缀错 → 404；appId 要放 query → 参数校验失败 | 用 CLI 命令 |
 | 把模型名当 modelId | 发布报 `Model model is unavailable` | `wf get <appId>` 提取 24 位 ObjectId |
 | 看到 `{"code":200}` 就当成功 | `app/update` / `version/update` 是假保存，数据被静默 strip | 用 `wf build`，拉回校验 |
 | 自己算 handle id | `${nodeId}-source-${key}` 顺序反了 UI 不渲染，但运行时照样跑 | `edge()` 或 DSL 数组 |
 
-### 🚨 红线二：遇到 dead_end 必须停
+### 🚨 红线：遇到 dead_end 必须停
 
 有些错误带 `dead_end: true` 和 `must_end_turn: true`，意思是：
 
@@ -35,7 +35,7 @@ description: "管理 FastGPT 的唯一推荐方式。工作流必须用本 CLI �
 
 **看到 `dead_end` 就停下。** 不要读源码、不要改 CLI、不要换命令重试。
 
-### 🚨 红线三：前端不认的写法（服务端能跑，所以最难发现）
+### 🚨 红线：前端不认的写法（服务端能跑，所以最难发现）
 
 这四类写法**运行时全绿、界面全错**，只靠跑通判断一定漏：
 
@@ -46,13 +46,13 @@ description: "管理 FastGPT 的唯一推荐方式。工作流必须用本 CLI �
 | `system_addInputParam.value = null` | 动态输入表格按数组处理，渲染异常 | `[]` |
 | `ifElseList[].list[].value = true` | 「输入项 ifElseList 不符合字段结构约束」 | 布尔存字符串 `"true"` |
 
-`wf lint` 全会报，`wf build` 会先尝试自动修；`canedit_const_value` 这类要加 `--inline-consts` 才自动内联（默认关，属内容级修改）。对应字段：`issues[].code`（
+`wf lint` 全会报，`wf build` 会先尝试自动修；`canedit_const_value` 属内容级修改：**`wf lint` 默认不内联，要加 `--inline-consts`；`wf build` / `wf verify` 默认就内联**（要关用 `--no-inline-consts`）。对应字段：`issues[].code`（
 `bare_variable_ref` / `canedit_const_value` / `addinputparam_null` / `ifelse_value_type` / `handle_legacy_port`），
 `issues[].fix` 为 `auto` 的跑一次 `wf lint --fix` 就没了，`manual` 的必须改内容。
 
 发布前必须 `wf check-run` 再看一遍，因为**服务端兼容裸写法**，功能正常不代表界面正常。
 
-### 🚨 红线五：并行容器（parallelRun）有三个必填结构，CLI 以前完全没管
+### 🚨 红线：并行容器（parallelRun）有三个必填结构
 
 `parallelRun` 里跑循环体时，FastGPT 靠三样东西判断「谁在我肚子里」，缺一个画布就报错：
 
@@ -78,7 +78,7 @@ description: "管理 FastGPT 的唯一推荐方式。工作流必须用本 CLI �
 
 ---
 
-### 🚨 红线六：`publish` 会静默丢节点，必须回读校验
+### 🚨 红线：`publish` 会静默丢节点，必须回读校验
 
 服务端会**静默丢弃「结构不合法」的节点**，`publish` 照样返回 200。实测：
 
@@ -96,7 +96,7 @@ description: "管理 FastGPT 的唯一推荐方式。工作流必须用本 CLI �
 
 ---
 
-### 🚨 红线七：`autoSave` 必须为 true，否则画布纹丝不动
+### 🚨 红线：`autoSave` 必须为 true，否则画布纹丝不动
 
 `POST /api/core/app/version/publish` 带 `isPublish:true, autoSave:false` 时**只写版本，不写草稿**，
 而画布读的是草稿 `app.nodes`。所以会出现「build 返回 ok、UI 检查也过，但打开画布毫无变化」。
@@ -105,7 +105,7 @@ description: "管理 FastGPT 的唯一推荐方式。工作流必须用本 CLI �
 
 ---
 
-### 🚨 红线八：code 节点的输入输出结构（踩了四个）
+### 🚨 红线：code 节点的结构与枚举（踩得最多的一处）
 
 ```jsonc
 // ① outputs 必须带系统输出，给了自定义项也不能顶替
@@ -123,27 +123,7 @@ description: "管理 FastGPT 的唯一推荐方式。工作流必须用本 CLI �
 //    （画布上表现为「每个节点到下游有两条线」）
 ```
 
----
-
-### 🚨 红线九：画布检查要看「待完善」，不是猜节点名
-
-FastGPT 自己在画布上做节点健康检查，命中时会显示「待完善：」区块。**这是最可靠的判据**，比匹配节点名靠谱得多。
-
-0.4.2 起 `ui-check` 已改成：
-- 全量抓 `innerText`（以前 `slice(0,4000)`，而 35 节点画布有 12000+ 字，后半部分永远漏检）
-- 关键词补齐 `需填写必填项` / `无效变量` / `不在同一流程作用域` / `未与其他节点连线`
-- 只要出现「待完善」→ `verdict: canvas_pending`（新增状态，区别于 canvas_broken）
-
-注意两类**假红字**，不要白改：
-- `错误信息`：code / readFiles 节点的 error 输出通道标志，删不掉也不影响运行
-- `选择引用变量`：code 节点 `system_addInputParam` 空行的占位
-
----
-
-### 🚨 红线四：code 节点的 outputs 是服务端硬枚举
-
-`outputs[]` 元素的 `type` / `valueType` 由服务端 zod 严格枚举，写错直接 400 `Data validation error`。
-0.3.0 起 `wf lint` 也会拦这类错（以前只查 return 字段，等于给假通行证）。
+`outputs[]` 每个元素的 `type` / `valueType` 由服务端 zod 严格枚举，写错直接 400 `Data validation error`。
 
 | 字段 | 必填 | 取值 |
 |---|---|---|
@@ -163,7 +143,24 @@ FastGPT 自己在画布上做节点健康检查，命中时会显示「待完善
 完整契约随时可查：`fastgpt schema code` 的 `outputsContract` 字段（含两份枚举）。
 
 **注意 `type` 不是数据类型**：写 `"type": "boolean"` 是错的（那是 `valueType` 的值），
-必须先 `"type": "static"`。这是踩得最多的一条。
+必须先 `"type": "static"`。
+
+---
+
+### 🚨 红线：画布检查要看「待完善」，不是猜节点名
+
+FastGPT 自己在画布上做节点健康检查，命中时会显示「待完善：」区块。**这是最可靠的判据**，比匹配节点名靠谱得多。
+
+0.4.2 起 `ui-check` 已改成：
+- 全量抓 `innerText`（以前 `slice(0,4000)`，而 35 节点画布有 12000+ 字，后半部分永远漏检）
+- 关键词补齐 `需填写必填项` / `无效变量` / `不在同一流程作用域` / `未与其他节点连线`
+- 只要出现「待完善」→ `verdict: canvas_pending`（新增状态，区别于 canvas_broken）
+
+注意两类**假红字**，不要白改：
+- `错误信息`：code / readFiles 节点的 error 输出通道标志，删不掉也不影响运行
+- `选择引用变量`：code 节点 `system_addInputParam` 空行的占位
+
+---
 
 ### 服务端 zod 报错怎么定位
 
@@ -210,7 +207,7 @@ fastgpt chat run <appId> -q "图里是什么" --file https://oss.example.com/a.p
 失败时错误 envelope 直接给修法：
 
 ```
-hint: 部署成功只代表服务端接受，不代表前端能渲染。按「红线三」逐条核：
+hint: 部署成功只代表服务端接受，不代表前端能渲染。按「前端不认的写法」逐条核：
       1) 裸变量占位 {{X}} → {{$VARIABLE_NODE_ID.X$}}
       2) canEdit:true 存常量 → 内联后删掉该输入项
       3) system_addInputParam.value = null → []
@@ -228,67 +225,22 @@ forbidden: 不要用 --no-ui-check 跳过校验让命令通过
 - 「禁止做什么」→ `forbidden` 字段 + 本文件红线
 - 只写在文档里 = 大概率没被读，等于没有
 
-### ✅ 节点目录校准：`wf nodes`（节点类型漂移检测）
+### 平台漂移检测（CLI 维护者用，agent 一般不需要）
 
-`lib/nodes.mjs` 的 20 个构造函数是「照某一版平台抄下来的静态快照」。平台新增/改名节点后，
-CLI 不会自动知道 —— 构造器里没有的节点只能手写原生 JSON，没有任何构造期保护。
+本地校验规则、节点构造器、DSL 快照都是「照某一版平台抄下来的静态快照」，平台升级会漂。
+四个命令让漂移可见，**哲学一致：只报漂移，不自动改代码**：
 
-```
-fastgpt wf nodes [--appId <advanced应用>] [--calibrate]
-```
-
-做法：CDP 打开编辑器 → 拉全部前端 chunk → 提取 `FlowNodeTypeEnum.*` → 与本地构造器清单比对：
-
-| 字段 | 含义 | 该怎么办 |
+| 命令 | 管什么 | 什么时候跑 |
 |---|---|---|
-| `missingLocal` | 线上有、本地无构造器 | 常用 → 补进 `lib/nodes.mjs`；不常用 → `node.raw()` 手拼 |
-| `extraLocal` | 本地有、线上枚举没见到 | 核实是否改名/删除 |
-| `incomplete` | 扫描不完整（<25 种） | **不判定缺失**，换真实 advanced 应用重试 |
+| `wf ruleset [--calibrate]` | 校验**规则**（什么算错）的版本漂移 | 目标实例升级后 |
+| `wf nodes [--appId <advanced应用>]` | **节点清单/类型**（能构造哪些节点）的漂移 | 平台新增/改名节点后 |
+| `dsl pull` | 节点**模板与枚举**快照，与旧快照 diff | 想跟进平台新字段时 |
+| `wf diffcheck <appId>` | 本地规则 vs 线上画布**行为**差分（造毒 → 双端判定） | 改了 `lib/validate.mjs` 后做回归 |
 
-**关键：必须带 `--appId` 指向一个 advanced 应用。** 空白 `/app/detail` 只加载壳（~18 种节点），
-真实应用才会懒加载完整编辑器 bundle（~38 种）。不带时自动取团队第一个 advanced 应用。
+对 agent 的实际含义只有一句：**这些命令报 `drift` / `incomplete` 代表本地知识可能过时，
+遇到据此给出的校验结论要留一分怀疑，不要当成绝对真理。**
 
-**完整性保护**：和 `judgeDatasetRefs` 的 `incomplete` 同一个道理 —— 只扫到壳时下「缺失」结论会把
-线上节点全判成不存在。所以抓到的类型数低于阈值（25）时标 `incomplete`、跳过缺失判定。
-
-**和 `wf ruleset` / `wf diffcheck` 的关系**：
-- `wf ruleset`：校验**规则**（什么算错）的漂移
-- `wf diffcheck`：校验**行为**（本地规则 vs 线上画布）的差分
-- `wf nodes`：**节点清单/类型**（能构造哪些节点）的漂移
-
-三者哲学一致：本地知识是静态快照，平台会漂，**让漂移可见，不自动改代码**。
-
-### ✅ 前后端校验差分：`wf diffcheck`（规则漂移检测）
-画布校验（ui-check）管「这一次能不能发」；差分（diffcheck）管「本地校验规则还准不准」。
-两者共用同一套 headless 引擎（`lib/browser.mjs`），但目的完全不同：
-
-```
-fastgpt wf diffcheck <appId> [--file <本地workflow.json>] [--only defect1,defect2]
-```
-
-做法：取一份**真实 workflow** → 往副本注入一组「已知缺陷」→ 本地 `validateWorkflow` 判一次、
-线上画布（真浏览器渲染）判一次 → 对照报「漂移」。
-
-| 缺陷 id | 注入什么 | 本地该命中 |
-|---|---|---|
-| `isolated_edge` | 删一条边制造孤立节点 | warning（没有任何入边 / 没有任何连线）|
-| `bad_valuetype` | 引用型输入 valueType 改错 | normalize 修，但原样 validate 该提示|
-| `dead_ref_in_code` | 代码里埋引用不存在节点 | 无效变量 |
-| `ifelse_bool` | ifElse 条件值设 boolean | ifelse_value_type |
-| `canedit_const` | canEdit 动态输入塞常量 | canedit_const_value |
-
-输出里每个探测点带 `localHit` / `remoteHit` / `drift`：
-
-- `drift: local_miss` → **本地规则漏**（前端抓到、本地没抓到）→ 该补 `lib/validate.mjs`
-- `drift: local_over` → **本地可能误报**（本地抓、前端放行）→ 该核规则是否过严
-
-**什么时候跑**：
-1. 目标平台升级后（配合 `wf ruleset` 看版本漂移）——确认本地规则是否失准
-2. 改了 `lib/validate.mjs` 后——做回归，防止越改越偏
-3. 想知道「某类坑本地到底能不能拦」时——按缺陷单点测 `--only ifelse_bool`
-
-> 差分不经 normalize（会提前把缺陷「修好」，导致误判成本地能抓）。它喂的是原始脏数据，
-> 所以能如实反映「本地规则面对真实脏输入时，抓不抓得住」。
+实现细节、阈值、抽 chunk 方法见 `docs/maintainer-calibration.md`（仅供改 CLI 的人看）。
 
 ### ✅ 多账号（多客户实例）：`account` 命令组
 
@@ -349,60 +301,6 @@ fastgpt wf build wf.json                            # 自动华为实例 + 华�
 
 > 每个账号有**自己的 dsl-snapshot**（版本不同快照不同），所以多实例下 `dsl pull` / `wf diffcheck` 天然隔离，不会串。
 
-### ✅ DSL 自动升级：`dsl pull`（节点模板快照）
-
-这是「自动升级 DSL」的核心。平台升级会新增/改节点、改字段，而 CLI 的构造器是静态的。
-`dsl pull` 从**目标实例自己的前端 chunk** 抽取节点模板 + 枚举，存成版本化快照，与旧快照 diff。
-
-```
-fastgpt dsl pull [--appId <advanced应用>] [--out <路径>] [--dry-run]
-```
-
-**数据来源（只用目标实例自己的，绝不拿开源版做锚点——商业版与开源版可能不同）**：
-- 内置节点模板：编辑器 bundle 里的对象字面量（`{id:Enum.xxx, templateType, avatar, inputs, outputs}`）
-- 枚举：bundle 里的 `FlowNodeTypeEnum` / `WorkflowIOValueTypeEnum` 等
-- 抽屉方法：平衡括号切对象 → 规整 JS 字面量 → 受限 `new Function` 求值（**不是逆向算法，是“抄它自己发的配置”**）
-
-**输出关键字段**：
-
-| 字段 | 含义 |
-|---|---|
-| `diff.addedNodes` | 平台新增了哪些节点 |
-| `diff.changedNodes` | 哪些老节点改了（avatar/templateType/+inputs/-inputs）|
-| `diff.enumDrift` | 枚举值变动（如新增一个 valueType）|
-| `coverage.noTemplate` | 枚举里有、但模板没拓到的节点（懒加载）|
-
-**互补格局（实测商业版实例）**：
-
-```
-13 个高频节点 → 只有手写构造器（workflowStart/chatNode/code/ifElse 等，工作流骨架）
-10 个低频节点 → 只有快照模板（toolParams/emptyNode/comment/tool/toolSet…，fromType 补上）
- 8 个         → 两边都没（懒加载未触发：formInput/userSelect/loop…）→ 用 raw() 或先用一次该类节点
-```
-
-**配合 `node.fromType`**：快照里有模板、但 nodes.mjs 没写构造器的节点，可直接通用构造：
-
-```js
-import { loadSnapshot, buildNodeFromTemplate } from './lib/dsl-snapshot.mjs';
-const snap = loadSnapshot();
-const n = buildNodeFromTemplate(snap, 'toolParams', 'n_tp', {
-  name: '工具参数',
-  inputs: [{ key: 'commentText', value: 'hello' }],   // 按 key 合并
-});
-```
-
-**能自动适配什么、不能适配什么（如实标注）**：
-
-| 场景 | 能否自动 |
-|---|---|
-| 平台**新增**节点 | ✅ `dsl pull` 拉到 → `fromType` 可用 |
-| 老节点**加字段** | ✅ 新构造自动带上 |
-| 老节点**字段改名/删除** | ⚠️ 能发现（diff），但迁移要人工确认（无自动映射魔法）|
-| **已存在的工作流**里的老节点 | ⚠️ 不会变，需 `wf migrate` 处理存量 |
-
-> 局限：节点模板可能懒加载（首次加该类节点才加载对应 chunk），所以快照能拿全“首批 bundle
-> 里有的”模板；`coverage.noTemplate` 会如实报缺口。压缩变量名会变，解析靠内容特征而非变量名。
-
 ### ✅ 工具市场插件：`plugin list` / `plugin schema`（自动推导插件参数）
 
 工具市场插件（markdown转文件、飞书webhook、钉钉webhook…）是**系统工具**，走统一 API，
@@ -445,10 +343,13 @@ $ fastgpt plugin schema systemTool-markdownTransform
 ### 交付前的唯一入口：`wf verify`
 
 ```
-fastgpt wf verify <file> [--inline-consts] [--variables '{...}'] [--ui-cmd '...{appId}...'] [--no-ui-check] [--appId <id>] [--keep]
+fastgpt wf verify <file> [--appId <id>] [--variables '{...}'] [--inline-consts] [--no-ui-check] [--keep]
 ```
 默认影子应用，七步 lint→validate→deploy→diff→run→ui→cleanup，任一步失败即停并带 `failedAt` + `hint`。
 **不要再手工拼 lint/build/diff/check-run**——顺序（尤其 UI 后要重跑 diff）已经固化在里面。
+
+内置画布校验已包含前端检查，**一般不需要 `--ui-cmd`**；
+只有想外挂自研的更细检查脚本时才用（命令里的 `{appId}` 会被替换成实际 appId）。
 
 ### 强制停止层
 
@@ -470,7 +371,7 @@ fastgpt wf verify <file> [--inline-consts] [--variables '{...}'] [--ui-cmd '...{
 **看到 `blocked: true` 不要再试任何相关命令。** 阻断会在用户完成配置、
 `fastgpt model id` 成功返回后自动解除（24 小时未解除会自动失效）。
 
-### 🚨 红线三：缺关键信息时，必须问用户，禁止绕过
+### 🚨 红线：缺关键信息时，必须问用户，禁止绕过
 
 需要以下任一项但当前没有时，**停下来向用户索要**，不要用占位符或伪造值硬走：
 
@@ -485,23 +386,29 @@ fastgpt wf verify <file> [--inline-consts] [--variables '{...}'] [--ui-cmd '...{
 `000000000000000000000000` 能通过格式校验，但部署后 100% 报
 `Model model is unavailable`。伪造等于让用户拿到一个跑不起来的半成品。
 
-真实部署时 CLI 会拿 DSL 里的 modelId 和团队真实候选比对，对不上直接 exit 3。
+真实部署时 CLI 会拿 DSL 里的 modelId 和团队真实候选比对，对不上直接报 `model_id_forged`（exit 14）。
 
-### 🚨 红线三：dry-run 也要登录
+### 🚨 红线：`wf check` 也要登录
 
 ```
-wf lint  <dsl.json>       纯语法检查（离线，可未登录）—— 不代表可部署
-wf build <dsl.json> --dry-run   需要登录，校验结构 + 验证 modelId/datasetId 真实性
-wf build <dsl.json>             真实写库（DSL 无 appId 时自动新建应用，输出 autoCreated+appId）
-chat run                        验证真的能跑
+wf lint  <dsl.json>   纯语法检查（离线，可未登录）—— 不代表可部署
+wf check <dsl.json>   需要登录，校验结构 + 验证 modelId/datasetId 真实性（不落库）
+wf build <dsl.json>   写库并发布（默认发布，不写 publish 就是 true）
+chat run              验证真的能跑
 ```
 
-**`wf build --dry-run` 强制要求登录。** 未登录会 exit 11 并让你去 init。
+**`wf build` 默认就是发布。** 要存成草稿必须显式写 `"publish": false`。
+草稿状态下 `chat run` 会一直等到超时 —— 对话接口只认已发布版本。
+
+**`wf check` 强制要求登录。** 未登录会 exit 11 并让你去 init。
+老写法 `wf build --dry-run` 仍然兼容，等价于 `wf check`。
+
+> `wf check` 只停在「校验通过」；想连部署、diff、运行时、画布一起验，用上节的 `wf verify`。
 
 **appId 可选**：DSL 里不写 `appId`、也没传 `--appId` 时，`wf build` 会在真实部署前自动新建应用
 （含 `pluginInput` → plugin，否则 advanced），输出 `appId` + `autoCreated: true`。把 appId 写回 DSL 避免下次重建。
 
-理由：dry-run 要验证 `modelId` 是否属于当前团队、`datasetId` 是否存在。
+理由：`wf check` 要验证 `modelId` 是否属于当前团队、`datasetId` 是否存在。
 不登录这些验证都做不了，「结构合法」的假象会让人误以为能部署。
 
 **只有 `wf lint` 是真正离线的**，它的输出会明确标注：
@@ -515,7 +422,7 @@ chat run                        验证真的能跑
 }
 ```
 
-**看到 `lintOnly: true` 就说明：还不能交付，必须登录后跑 `wf build`。**
+**看到 `lintOnly: true` 就说明：还不能交付，必须登录后跑 `wf verify`（或 `wf build`）。**
 
 **唯一合法的建工作流方式**：
 
@@ -534,8 +441,8 @@ cat > my-workflow.json <<'DSL'
 }
 DSL
 
-# 2. 先干跑校验（不触网）
-fastgpt wf build my-workflow.json --dry-run
+# 2. 先只校验，不落库（需要登录；老写法 wf build --dry-run 等价）
+fastgpt wf check my-workflow.json
 
 # 3. 部署
 fastgpt wf build my-workflow.json
@@ -653,7 +560,7 @@ fastgpt info --json     # 结构化，给 agent 解析
 
 ### `can` —— 语义化能力（推荐 agent 读这个）
 
-`permissions` 是 17 个原始布尔字段（`hasDatasetCreatePer` 之类，难记）。
+`permissions` 是一组 `hasXxxPer` 原始布尔字段（数量随平台变化，难记）。
 `can` 是派生出的语义化版本：
 
 ```json
@@ -681,7 +588,7 @@ fastgpt info --json     # 结构化，给 agent 解析
 
 | 命令 | notice.type | 提示内容 |
 |---|---|---|
-| `wf build --dry-run` | `dry_run_only` | 只校验了结构，还必须真实部署 + chat run |
+| `wf check` | `dry_run_only` | 只校验了结构，还必须真实部署 + chat run |
 | `app create` | `app_created` | 应用节点为空，此时无法对话，下一步写 DSL |
 | `ds add-file/text/link` | `training_async` | 训练异步执行，此时检索返回空，轮询 `ds training` |
 | `ds search` 空结果 | `empty_result` | 可能训练未完成，不一定是配置错误 |
@@ -689,7 +596,7 @@ fastgpt info --json     # 结构化，给 agent 解析
 
 **看到 `_notice` 就按 `hint` 走下一步，不要忽略。**
 
-## 集合标签的 3 个接口陷阱（已固化在 `ds tag` 里）
+## 集合标签的接口陷阱（已固化在 `ds tag` 里）
 
 实测（cloud.fastgpt.cn）得到的三条反直觉契约，手写脚本时必踩：
 
@@ -899,14 +806,16 @@ fastgpt auth scan --wait --session-id 9460
 2. `wf get <任意已有应用>` 提取 `<LLM_MODEL_OBJECT_ID>`（不要猜）
 3. `ds list --all` 拿知识库 ID（如果要用 RAG；嵌套在文件夹里的库只有 `--all` 才列得出）
 4. 写 DSL 文件
-5. `wf build xxx.json --dry-run` —— **必须通过，有 error 就改 DSL，不要绕过**
-6. `wf build xxx.json` 部署
-7. `chat run --appId <id> -q "测试问题" --detail` 验证真的能跑
+5. `wf lint xxx.json --fix fixed.json` —— 离线先把能自动修的修掉
+6. `wf verify fixed.json` —— **影子应用跑全链路验收，通过才算合法**（有 issue 就改 DSL，不要绕过）
+7. `wf build fixed.json` 写进目标应用；已有 appId 时也可以 `wf verify fixed.json --appId <id>` 直接对生产验
+8. `chat run --appId <id> -q "测试问题" --detail` 验证真的能跑
 
 ## 自检清单（交付前必过）
 
 - [ ] 我没有手写任何 `nodeId` / `sourceHandle` / `flowNodeType`
-- [ ] DSL 通过了 `--dry-run`，warnings 也看过
+- [ ] `wf lint --fix` 后 issues 清零，或剩下的都是 manual 且我已逐条改完
+- [ ] `wf verify` 全链路通过（`verdict: all_passed`），warnings 也看过
 - [ ] modelId 是 24 位 hex，不是我猜的模型名
 - [ ] 我用 `chat run` 实跑过，`trace` 显示走了预期节点
 - [ ] 我拉回 `wf get` 确认节点数、连线数和预期一致
@@ -950,8 +859,15 @@ fastgpt auth whoami    # 返回 _id / username / team
 ```json
 {
   "ok": false,
-  "error": "未登录或登录已失效。请先执行其中之一：\n  fastgpt auth login --user <账号> --pass <密码>\n  fastgpt auth scan              # 打开浏览器扫码",
-  "code": 401
+  "error": {
+    "type": "auth",
+    "subtype": "not_logged_in",
+    "message": "未登录或登录已失效",
+    "hint": "运行 fastgpt init（首次使用），或 fastgpt auth login --user <账号> --pass <密码>，扫码账号用 fastgpt auth scan。",
+    "next_command": "fastgpt init",
+    "action_required": "user",
+    "forbidden": "不要跳过登录直接写 DSL —— 未登录时 modelId 无法校验，产出的一定是跑不起来的半成品"
+  }
 }
 ```
 
@@ -998,105 +914,74 @@ fastgpt wf get <appId> | grep -o '"modelId"[^,]*'
 
 ## 命令速查
 
+不知道敲什么就现查，别在文档里找 —— 命令的真源是 CLI 自己：
+
 ```bash
-# 自检
+fastgpt help                 # 全部命令分组
+fastgpt help wf              # 某组下的子命令
+fastgpt help wf build        # 单条命令的 flags / 输出字段 / 示例
+fastgpt start                # 我不知道下一步该做什么
+```
+
+下面只列高频路径，**完整参数一律以 `--help` 为准**（这里不重复维护第二份）。
+
+```bash
+# 认证 / 自检
+fastgpt init --preset cn
 fastgpt doctor
+fastgpt auth scan --no-wait                 # 第一轮；--wait --session-id <id> 第二轮
 
-# 认证
-fastgpt auth login --user U --pass P
-fastgpt auth scan --no-wait                        # 第一轮
-fastgpt auth scan --wait --session-id <id>         # 第二轮
-fastgpt auth whoami
+# 模型（modelId 必须是 24 位 ObjectId，model list 只有名字）
+fastgpt model id
 
-# 模型
-fastgpt model list --type llm          # 只看名字，没有 ID
-fastgpt model id                        # 从已有应用提取 modelId（ObjectId）
-
-# 应用
+# 应用 / 发布渠道
 fastgpt app list
 fastgpt app create --name "我的工作流" --type advanced
-fastgpt app detail <appId>
-fastgpt app delete <appId>
+fastgpt app share create --appId <id> --name "对外分享" --type share|iframe|apikey
 
-# 发布渠道（分享链接 / 嵌入 / API）
-fastgpt app share create --appId <id> --name "对外分享" --type share
-fastgpt app share create --appId <id> --name "网页嵌入" --type iframe
-fastgpt app share create --appId <id> --name "API访问" --type apikey --qpm 200
-fastgpt app share list   --appId <id>
-fastgpt app share delete <_id>
-
-# 工作流
-fastgpt wf build <dsl.json> --dry-run     # 只校验，不写库
-fastgpt wf build <dsl.json>               # 保存为草稿
-fastgpt wf validate <workflow.json>
-fastgpt wf get <appId> [--out wf.json]
-fastgpt wf publish <appId>
+# 工作流（全链路见「交付前的唯一入口：wf verify」）
+fastgpt wf lint <dsl.json> --fix fixed.json    # 离线查 + 自动修
+fastgpt wf check <dsl.json>                    # 只校验不落库（= 老写法 build --dry-run）
+fastgpt wf verify <dsl.json>                   # 影子应用跑全链路，跑完即删
+fastgpt wf build <dsl.json>                    # 写库并发布（默认发布）
+fastgpt wf get <appId> --out wf.json           # 导出线上 DSL
 
 # 知识库
-fastgpt ds list --all          # 递归列出全部知识库（含文件夹内嵌套库）
+fastgpt ds list --all                          # 必须加 --all，否则看不到文件夹内嵌套库
 fastgpt ds create --name "知识库名"
-fastgpt ds detail <datasetId>
-fastgpt ds delete <datasetId>
+fastgpt ds add-file <datasetId> ./doc.pdf
+fastgpt ds add-batch <datasetId> ./docs --ext pdf,md   # 批量（递归 + 过滤 + 并发）
+fastgpt ds collections <datasetId>             # 文档列表
+fastgpt ds training <collectionId>             # done=true 才能检索
+fastgpt ds search <datasetId> "查询词"          # 检索召回测试
+fastgpt ds perm <datasetId> on                 # 开启文档级权限
 
-# 知识库文档（RAG 内容）
-fastgpt ds add-file <datasetId> ./doc.pdf              # 单文件
-fastgpt ds add-batch <datasetId> ./docs --ext pdf,md    # 批量（递归+过滤+并发）
-fastgpt ds add-text <datasetId> --name "标题" --text "内容"
-fastgpt ds add-link <datasetId> https://example.com
-fastgpt ds add-qa <datasetId> --file qa.json            # QA 问答对
-fastgpt ds collections <datasetId>               # 文档列表
-fastgpt ds training <collectionId>               # 训练进度（done=true 才可用）
-fastgpt ds data <collectionId>                   # 切分后的数据块
-fastgpt ds search <datasetId> "查询词"            # 检索召回测试
-fastgpt ds retrain <collectionId>
-fastgpt ds del <collectionId>
-fastgpt ds perm <datasetId> on                   # 开启文档级权限
-
-# 集合标签（商业版 v4.17.1+）：多维度过滤检索范围
-fastgpt ds tag list <datasetId>                            # 现有标签维度
-fastgpt ds tag create <datasetId> --tag 文档分类           # 建维度（待选 --type string|number|datetime|array）
+# 集合标签（商业版 v4.17.1+）
+fastgpt ds tag list <datasetId>
+fastgpt ds tag create <datasetId> --tag 文档分类 --type string|number|datetime|array
 fastgpt ds tag set <datasetId> <collectionId> --tag 文档分类 --value 合同审核
-fastgpt ds tag set <datasetId> <collectionId> --pairs "文档分类=合同审核,保密等级=内部"
 fastgpt ds tag batch <datasetId> --ids id1,id2 --tag 保密等级 --value 内部 [--append]
-fastgpt ds tag batch <datasetId> --ids id1,id2 --mode remove --tag 保密等级
-fastgpt ds collections <datasetId> --tag 保密等级=内部      # 按标签筛选（当前页内）
-
-# ============ 权限（permission: 1管理 2写 4读，相加）============
-# 读写=6  只读=4  全权=7  传 0 表示移除
-
-# ⚠️ collaborators 是「完整列表」语义，不是增量。
-#    CLI 已自动先查现状再合并，不用手动处理。但如果直接调 API，
-#    只传新成员等于把 admin 删掉，会报 can_not_edit_admin_permission。
-
-# 知识库 / 集合 / 应用
-fastgpt perm dataset <datasetId>                     # 查协作者
-fastgpt perm dataset <datasetId> --set tmbId:6       # 设为读写
-fastgpt perm collection <collectionId> [--set tmbId:6]
-fastgpt perm app <appId> [--set tmbId:6] [--del tmbId]
-fastgpt ds perm <datasetId> on                       # 开文档级权限（之后集合可单独授权）
-
-# 团队成员
-fastgpt perm member                                  # 列表（拿 tmbId）
-fastgpt perm member --count
-fastgpt perm member --search 张
-fastgpt perm member --del <tmbId>                    # 移除
-fastgpt perm member --restore <tmbId>                # 恢复
-fastgpt perm member --rename tmbId:新名字
-
-# 团队级权限（整个团队的能力边界）
-fastgpt perm team                                    # 查
-fastgpt perm team --set tmbId:4                      # 设为只读
-fastgpt perm team --del <tmbId>
-
-# 邀请链接 —— 成员唯一的加入方式，没有直接 add 接口
-fastgpt perm invite                                  # 列出
-fastgpt perm invite --create --desc "研发组" --expires 7d --limit -1
-fastgpt perm invite --forbid <linkId>                # 禁用
 
 # 运行
 fastgpt apikey create --name cli
 fastgpt chat run --appId <id> -q "问题" --detail
 ```
+
+### 权限速查
+
+权限值 `1管理 2写 4读`，相加：读写=6、只读=4、全权=7、传 0 移除。
+
+```bash
+fastgpt perm dataset <datasetId> --set tmbId:6         # 知识库
+fastgpt perm collection <collectionId> --set tmbId:6   # 单个文档（需先 ds perm on）
+fastgpt perm app <appId> --set tmbId:6 [--del tmbId]   # 应用
+fastgpt perm member [--search 张] [--del|--restore|--rename]   # 团队成员，列表里有 tmbId
+fastgpt perm team --set tmbId:4                        # 团队级能力边界
+fastgpt perm invite --create --expires 7d --limit -1   # 邀请链接是成员唯一加入方式
+```
+
+> ⚠️ collaborators 是「完整列表」语义，不是增量。CLI 已自动先查现状再合并；
+> 直接调 API 时只传新成员等于把 admin 删掉，会报 `can_not_edit_admin_permission`。
 
 ## 工作流 DSL
 
@@ -1148,16 +1033,17 @@ fastgpt chat run --appId <id> -q "问题" --detail
 **引用简写**：`"n_start:userChatInput"` 会自动转成 `["n_start","userChatInput"]`。
 **知识库简写**：`"ID:名称"` 会自动展开为完整 dataset 对象。
 
-### 节点类型清单（11 种内置）
+### 内置节点类型清单
 
-`start` `chat` `classify` `datasetSearch` `answer` `readFiles` `contentExtract`
-`ifElse` `textConcat` `http` `code`
+`start` `chat` `agent` `classify` `datasetSearch` `answer` `readFiles` `contentExtract`
+`ifElse` `textConcat` `http` `code` `toolCall` `pluginInput` `pluginOutput` `pluginModule`
+`parallelRun` `loopStart` `loopEnd` `variableUpdate` `raw`
 
-详细参数见下方表格。
+单个节点的完整规格：`fastgpt schema <类型>`（如 `fastgpt schema code`）。
 
 ### 不在清单里怎么办 —— 用 `raw`，不要绕开 CLI
 
-如果需要的节点（如 `agent`、`toolCall`、`loop`、`userSelect`）没有构造器，
+如果需要的节点没构造器（如 `userSelect`、平台新出的节点），
 用 `raw` 直接传完整节点 JSON。它仍会走校验和保存，不会让你掉进那些坑：
 
 ```json
@@ -1184,7 +1070,9 @@ fastgpt chat run --appId <id> -q "问题" --detail
 **注意**：`raw` 的连线仍要在 `edges` 里手写，但 handle 由 `edge()` 生成，不用自己拼。
 分支节点的 `sourceHandle` 写分支 key 即可（如 `["n_custom","n_next","branchKey"]`）。
 
-### 支持的节点类型
+### 常用节点关键参数
+
+（完整规格一律查 `fastgpt schema <类型>`，这里只列最容易写错的几个）
 
 | type | 说明 | 关键参数 |
 |---|---|---|
@@ -1222,24 +1110,42 @@ start → chat → ifElse ─[true]→ answer
 
 ## 校验阶段能拦下什么
 
-`wf build` 在写库前自动校验，任一项不通过则退出码 2、不写库：
+`wf build` 在写库前自动校验，任一项不通过则退出码 2、不写库。
+**下表就是 `issues[].code` 的全部可能值**，报错里看到哪个码就查哪一行：
 
-- nodeId 重复 / 缺失
-- edge 指向不存在的节点
-- 分支 key 不在上游 `agents` 里
-- sourceHandle / targetHandle 格式错误
-- 引用指向不存在的节点或输出
-- 引用但 selectedType 不是 reference
-- 孤立节点（警告）
-- modelId 不是 ObjectId（警告）
+| code | 查什么 | `fix` |
+|---|---|---|
+| `handle_format` | sourceHandle 形状错（应为 `{id}-source-<key>`） | auto |
+| `handle_branch` | 分支 key 不在上游 classify 节点的 `branches[].key` 里 | **manual** |
+| `handle_legacy_port` | 用的是旧版按输出 key 命名的 handle | auto |
+| `handle_target` | targetHandle 不对（应为 `{id}-target-left`） | auto |
+| `ref_node` | 引用了不存在的节点 | **manual** |
+| `ref_output` | 引用了节点上不存在的输出（报错里会列可用值） | **manual** |
+| `ref_type_mismatch` | 引用值类型与输入 valueType 不符 | auto |
+| `ref_selected_type` | 是引用但 `selectedType` 不是 `reference` | auto |
+| `var_undefined` | 引用了 `chatConfig.variables` 里未定义的全局变量 | **manual** |
+| `bare_variable_ref` | prompt/code 里写了裸占位 `{{X}}` | auto |
+| `bare_variable_undefined` | 裸占位 `{{X}}`，且 variables 里没定义 X | **manual** |
+| `canedit_const_value` | `canEdit:true` 的输入存了常量 | **manual**（`--inline-consts` 可自动） |
+| `addinputparam_null` | `system_addInputParam.value` 是 null | auto |
+| `ifelse_valuetype_enum` | ifElse 的 `valueType` 不是 `input` / `reference` | auto |
+
+`auto` 的跑一次 `wf lint --fix fixed.json` 就没了，`manual` 的必须改内容。
+
+另有两类**不属于 validate**、但 build 会拦的检查：
+
+| 检查 | 时机 | 行为 |
+|---|---|---|
+| modelId 真实性 | 部署前（需登录） | 格式不是 24 位 hex → 直接报错；格式对但不是本团队的 → `model_id_forged` |
+| datasetId 真实性 | 部署前（需登录） | 文件夹 ID 或不存在 → `dataset_is_folder` / `dataset_not_found` |
 
 ## 回归测试
 
 ```bash
-npm test    # 62 项断言，纯离线
+npm test    # 纯离线，不需要登录、不触网
 ```
 
-覆盖：15 种节点构造器、9 类校验规则、错误契约字段、`_notice` 挂载。
+覆盖：节点构造器与目录快照一致性、校验规则、错误契约字段、`_notice` 挂载、导入续跑。
 
 改动构造器或校验器后先跑这个。
 
