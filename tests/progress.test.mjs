@@ -55,9 +55,11 @@ test('elapsed 单调递增（用于「卡在哪一步」的判断）', async () 
 
 test('静态断言：关键长命令都接入了进度（防回归）', () => {
   const bin = fs.readFileSync(path.join(root, 'bin', 'fastgpt.mjs'), 'utf8');
-  for (const label of ['wf build', 'wf verify', 'wf check-run']) {
+  for (const label of ['wf verify', 'wf check-run']) {
     assert.ok(bin.includes(`createProgress('${label}'`), `${label} 缺少阶段进度输出`);
   }
+  // build 与 check 共用一个实现，label 按实际命令切换
+  assert.ok(bin.includes("createProgress(f.check ? 'wf check' : 'wf build'"), 'wf build/check 缺少阶段进度输出');
   // ui-check 的轮询要能回报进度（否则画布慢时仍无反馈）
   assert.ok(bin.includes('progress: (m, extra) => prog('), 'ui-check 未接进度回调');
 });
@@ -67,6 +69,14 @@ test('静态断言：不再有「固定 sleep 等部署」这种盲等', () => {
   const fixedSleeps = bin.match(/setTimeout\(r,\s*\d{3,}\)/g) || [];
   // 允许的只剩：重试退避（1500 * (attempt+1) 那类不是字面量）与轮询间隔常量
   assert.ok(!bin.includes('setTimeout(r, 1200)'), '发布后回读不该再固定等 1200ms，改为轮询');
+});
+
+test('静态断言：wf check 是 build --dry-run 的同一实现（不允许两份逻辑）', () => {
+  const bin = fs.readFileSync(path.join(root, 'bin', 'fastgpt.mjs'), 'utf8');
+  assert.match(bin, /async 'wf check'\(args, f\) \{\s*\n\s*return commands\['wf build'\]\(args, \{ \.\.\.f, check: true, 'dry-run': true \}\);/,
+    'wf check 必须转调 wf build，否则两份校验逻辑迟早漂移');
+  // 真 build 与 dry-run 共用同一份 verified 明细
+  assert.ok(bin.includes('const verified = {'), 'verified 明细应提到分支外，dry-run 与真 build 共用');
 });
 
 test('静态断言：ui-check 不再死等 8 秒首帧', () => {

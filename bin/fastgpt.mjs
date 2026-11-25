@@ -98,6 +98,7 @@ const PRINCIPLE = {
 const INTENT_ROUTES = [
   { intent: '读线上已有的工作流结构（nodes/edges/chatConfig）', cmd: 'fastgpt app detail <appId>', note: '直接返回 DSL，不用 curl、不用读源码', keys: ['读', '导出', '线上', '结构', 'dsl', 'workflow', '现有'] },
   { intent: '部署/更新工作流并一次验完', cmd: 'fastgpt wf verify <file>', note: 'lint→校验→部署→diff→运行时→画布，影子应用跑完即删', keys: ['部署', '发布', '验证', 'build', 'verify', '上线'] },
+  { intent: '只校验、不落库（先确认 ID 是不是真的）', cmd: 'fastgpt wf check <file>', note: '结构+渲染契约+本实例真实 modelId/datasetId；不建应用、不写不发布', keys: ['校验', 'dry-run', 'dryrun', '检查', 'check', '不落库'] },
   { intent: '真跑一次对话/工作流看输出', cmd: 'fastgpt wf check-run <appId> -q "问题"', note: '抓未替换变量与空回答；--variables 传参', keys: ['运行', '测试', 'check', 'flowtest', '调用', '跑'] },
   { intent: '查某节点支持哪些字段、怎么写字', cmd: 'fastgpt schema <节点类型>', note: '如 schema datasetSearch；含 ctor/fields/枚举/示例', keys: ['节点', '字段', '标签过滤', 'datasetsearch', 'schema', '怎么写'] },
   { intent: '拉线上前端节点模板与枚举快照', cmd: 'fastgpt dsl pull', note: '存版本化快照并 diff，平台升级后先跑这个', keys: ['快照', '模板', 'pull', '枚举'] },
@@ -154,6 +155,17 @@ const COMMAND_DOC = {
     },
     output: 'ok / appId / nodes / edges / publish / warnings',
     examples: ['fastgpt wf build fixed.json --dry-run']
+  },
+  'wf check': {
+    usage: 'fastgpt wf check <file> [--appId <id>] [--refresh-model]',
+    about: '只校验不落库（等价 wf build --dry-run）：结构 + 前端渲染契约 + 本实例真实 modelId/datasetId。需要登录，但不建应用、不写草稿、不发布。',
+    flags: {
+      '--appId <id>': '可选，仅用于上下文',
+      '--refresh-model': '忽略 modelId 缓存，实时重扫本实例',
+      '--quiet': '关闭 stderr 阶段进度',
+    },
+    output: 'ok / dryRun / nodes / edges / verified{modelId,datasetIds,datasetScan,uncheckedRefs}',
+    examples: ['fastgpt wf check wf.json', 'fastgpt wf check wf.json --refresh-model'],
   },
   'wf verify': {
     usage: 'fastgpt wf verify <file> [--appId <id>] [--inline-consts] [--variables \'{...}\'] [--ui-cmd \'<cmd {appId}>\'] [--keep]',
@@ -2512,7 +2524,7 @@ const commands = {
     const file = f.file || args[0];
     if (!file) fail('需要 DSL 文件路径');
     // 阶段进度写 stderr：agent 靠它判断「在跑」而不是「卡死」，不用 sleep 猜
-    const prog = createProgress('wf build', { enabled: f.quiet ? false : undefined });
+    const prog = createProgress(f.check ? 'wf check' : 'wf build', { enabled: f.quiet ? false : undefined });
     // 默认内联 canEdit 常量：lint 修过的东西 build 不该再拦一次（--no-inline-consts 关闭）
     const wf = loadWorkflow(file, { ...f, 'inline-consts': f['inline-consts'] !== false });
     // appId 可为空：为空时在 dry-run 之后、真实部署前自动新建应用（见下）。
@@ -2599,18 +2611,22 @@ const commands = {
       });
     }
 
+    // 前置校验明细：dry-run 和真 build 共用同一份，都输出到 JSON。
+    // 以前只有 dry-run 有 verified，真 build 时这些校验也做了但结果不落盘，
+    // agent 只能「信它做了」。
+    const verified = {
+      modelId: true,
+      datasetIds: refs.incomplete ? 0 : refs.checked,
+      datasetScan: refs.incomplete ? 'incomplete' : 'ok',
+      uncheckedRefs: refs.dynamic.length + refs.malformed.length,
+      ...(refs.incomplete ? { scanErrors: refs.errors } : {})
+    };
+
     if (f['dry-run']) {
       out(withNotice(
         { ok: true, dryRun: true, nodes: nodes.length, edges: edges.length,
           autoFixed: (wf.fixes || []).length ? wf.fixes : undefined,
-          warnings: v.warnings,
-          verified: {
-            modelId: true,
-            datasetIds: refs.incomplete ? 0 : refs.checked,
-            datasetScan: refs.incomplete ? 'incomplete' : 'ok',
-            uncheckedRefs: refs.dynamic.length + refs.malformed.length,
-            ...(refs.incomplete ? { scanErrors: refs.errors } : {})
-          } },
+          warnings: v.warnings, verified },
         Notice.dryRunOnly()
       ));
       return;
@@ -2684,12 +2700,26 @@ const commands = {
     }
 
     const payload = { ok: true, appId, ...(autoCreated ? { autoCreated: true, autoCreatedHint: `已自动新建应用 ${appId}，建议写回 DSL 的 "appId" 字段避免下次重复建` } : {}), nodes: nodes.length, edges: edges.length, publish: published,
+                      verified,
                       // autoFixed：normalize 在提交前自动修掉的问题（valueType 对齐、parentNodeId、
                       // childrenNodeIdList、loopEndInput、x/y → position）。不输出的话，
                       // 「我明明写错了却没报错」会让人以为检查没生效。
                       autoFixed: (wf.fixes || []).length ? wf.fixes : undefined,
                       warnings: v.warnings, ui };
     out(published ? payload : withNotice(payload, Notice.notPublished()));
+  },
+
+  /**
+   * 只校验不落库 —— `wf build --dry-run` 的正式子命令写法。
+   *
+   * 为什么要有它（而不是只留 --dry-run）：
+   *   · 命令表里有个动词，agent 用 `fastgpt help wf` 就能看见「校验」这个动作；
+   *     只给 flag 时它得先知道 build 存在、再知道有 --dry-run，多两步。
+   *   · 语义上是「检查」，不是「构建时的一个选项」，用动词更不容易误判成已经部署。
+   * 实现直接转调 build，避免两份逻辑漂移。
+   */
+  async 'wf check'(args, f) {
+    return commands['wf build'](args, { ...f, check: true, 'dry-run': true });
   },
 
   /** 纯语法检查：离线，不验证 ID 真实性，不代表可部署 */
@@ -5005,6 +5035,7 @@ const commands = {
           'build <dsl.json|原生导出.json> [--dry-run]   需要登录；构建前自动规范化（含 canEdit 常量内联）',
           'lint <file> [--fix out.json] [--inline-consts]  离线：语法 + 渲染契约检查',
           'validate <json>                同 lint（别名）',
+          'check <file>                   只校验不落库（= build --dry-run）：结构+契约+ID 真实性',
           'verify <file> [--appId] [--ui-cmd]  一条龙：lint→校验→部署→diff→运行时→(UI)，默认影子应用跑完即删',
           'diff <appId> <file>            提交 vs 落库分类对比：服务端 migration 改了/丢了什么',
           'check-run <appId> [-q] [--variables] [--verbose]  运行时体检：抓未替换变量',
