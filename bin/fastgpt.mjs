@@ -116,7 +116,7 @@ const COMMAND_DOC = {
       '--no-inline-consts': '关闭 canEdit 常量自动内联',
       '--appId <id>': '文件里没有 appId 时用它',
       '--no-model-check': '跳过 modelId 存在性校验（只校验 24 位格式，跨实例迁移时可能要用）',
-      '--refresh-model': '不用 modelId 缓存，强制重扫本实例的可用 modelId'
+      '--refresh-model': '忽略 modelId 缓存，实时重扫本实例（登录时已自动预热）'
     },
     output: 'ok / appId / nodes / edges / publish / warnings',
     examples: ['fastgpt wf build fixed.json --dry-run']
@@ -131,7 +131,7 @@ const COMMAND_DOC = {
       '--ui-cmd <cmd>': '外挂前端校验命令，{appId} 会被替换（默认已内置画布校验，一般不需要）',
       '--no-ui-check': '跳过内置画布渲染校验（不推荐：跳过会漏掉「服务端能跑、界面全错」的问题）',
       '--no-model-check': '跳过 modelId 存在性校验（只校验 24 位格式）',
-      '--refresh-model': '不用 modelId 缓存，强制重扫',
+      '--refresh-model': '忽略 modelId 缓存，实时重扫本实例',
       '--keep': '保留影子应用便于排查'
     },
     output: 'verdict:all_passed | {ok:false, failedAt, hint, steps}',
@@ -376,7 +376,7 @@ let lastModelScan = null;
  * 扫描团队应用，收集可用 modelId。
  * 先查账号级缓存（<HOME>/models.json）：命中则不触网；refresh=true 强制重扫。
  */
-async function scanModelIds({ refresh = false } = {}) {
+async function scanModelIds({ refresh = false, concurrency = 6 } = {}) {
   const base = getBase();
   const cache = modelCacheStatus({ base, refresh });
   if (cache.hit) {
@@ -385,29 +385,58 @@ async function scanModelIds({ refresh = false } = {}) {
   }
 
   const apps = await client.post('/api/core/app/listV2', { parentId: null, searchKey: '' });
-  const list = apps.list || apps || [];
+  const list = (apps.list || apps || []).filter(a => ['advanced', 'simple', 'chatAgent'].includes(a.type));
+
+  // 并发拉应用详情：串行时 20 个应用 ≈ 0.9s，并发 6 路 ≈ 0.2s。
+  // build 每次都要扫（保证 modelId 是本实例最新的），所以这个耗时必须压下去。
   const found = [];
   const seen = new Set();
-  for (const a of list) {
-    if (!['advanced', 'simple', 'chatAgent'].includes(a.type)) continue;
-    try {
-      const d = await client.get(`/api/core/app/detail?appId=${a._id}`);
-      for (const n of d.nodes || []) {
-        for (const inp of n.inputs || []) {
-          if (inp.key !== 'modelId') continue;
-          const v = inp.value;
-          if (typeof v !== 'string' || !MODEL_ID_RE.test(v) || seen.has(v)) continue;
-          seen.add(v);
-          found.push({ modelId: v, fromApp: a.name, node: n.nodeId });
+  let cursor = 0;
+  const worker = async () => {
+    while (cursor < list.length) {
+      const a = list[cursor++];
+      try {
+        const d = await client.get(`/api/core/app/detail?appId=${a._id}`);
+        for (const n of d.nodes || []) {
+          for (const inp of n.inputs || []) {
+            if (inp.key !== 'modelId') continue;
+            const v = inp.value;
+            if (typeof v !== 'string' || !MODEL_ID_RE.test(v) || seen.has(v)) continue;
+            seen.add(v);
+            found.push({ modelId: v, fromApp: a.name, node: n.nodeId });
+          }
         }
-      }
-    } catch {}
-  }
+      } catch { /* 单个应用读失败不影响整体 */ }
+    }
+  };
+  const t0 = Date.now();
+  await Promise.all(Array.from({ length: Math.min(concurrency, list.length || 1) }, worker));
 
   // 只缓存成功的扫描（found 为空也缓存：说明这个团队确实没配模型，避免每次重扫 20+ 应用）
   const entry = writeModelCache(base, found);
-  lastModelScan = { source: 'live', base, scannedAt: entry.scannedAt, count: found.length, cacheSkipped: cache.reason };
+  lastModelScan = {
+    source: 'live', base, scannedAt: entry.scannedAt, count: found.length,
+    appsScanned: list.length, elapsedMs: Date.now() - t0, cacheSkipped: cache.reason,
+  };
   return found;
+}
+
+/**
+ * 登录成功后静默预热 modelId 缓存。
+ * 为什么放在登录：登录是低频操作、且此刻凭据一定有效 —— 用它付扫描成本，
+ * 后续 build/doctor 直接命中缓存（0 HTTP）。失败一律吞掉，不能影响登录结果。
+ * FASTGPT_VERBOSE=1 时会打印一行预热摘要。
+ */
+async function warmModelCache() {
+  try {
+    const models = await scanModelIds({ refresh: true });
+    if (process.env.FASTGPT_VERBOSE) {
+      console.error(`✓ 已预热 modelId 缓存：${models.length} 个（扫了 ${lastModelScan?.appsScanned ?? 0} 个应用，${lastModelScan?.elapsedMs ?? '?'}ms）`);
+    }
+    return models;
+  } catch {
+    return null;   // 预热失败无所谓：build 时会自己扫
+  }
 }
 
 /** 纯静态检查：不触网，只列出问题，不阻断 */
@@ -1297,6 +1326,7 @@ const commands = {
 
       if (f['no-info']) {
         out({ ok: true, base, config: CONFIG_PATH, user: me.username, team: me.team?.teamName });
+        await warmModelCache();
         return;
       }
 
@@ -1304,6 +1334,7 @@ const commands = {
       console.error(`\n✓ 已连接 ${base}（${me.username} / ${me.team?.teamName}）`);
       console.error('  正在读取环境信息…\n');
       await commands['info']([], {});
+      await warmModelCache();   // 静默预热，供后续 wf build 直接用
     } finally {
       rl?.close();
     }
@@ -1883,10 +1914,12 @@ const commands = {
       }
       const me = await ensureAuth({ interactive: true });
       out({ ok: true, user: me.username, userId: me._id, team: me.team?.teamName, tmbId: me.team?.tmbId });
+      await warmModelCache();   // 静默预热 modelId 缓存
       return;
     }
     const u = await passwordLogin(user, pass);
     out({ ok: true, user: u.username, userId: u._id, team: u.team?.teamName, tmbId: u.team?.tmbId });
+    await warmModelCache();
   },
 
   async 'auth scan'(args, f) {
@@ -1894,12 +1927,14 @@ const commands = {
     if (f.wait && f['session-id']) {
       const me = await resumeScan(String(f['session-id']), { timeoutSec: Number(f.timeout) || 240 });
       out({ ok: true, user: me.username, userId: me._id, team: me.team?.teamName, tmbId: me.team?.tmbId });
+      await warmModelCache();
       return;
     }
     // 第一轮：--no-wait 立即返回，交给用户操作
     const r = await scanLogin({ timeoutSec: Number(f.timeout) || 240, noWait: !!f['no-wait'] });
     if (r?.noWait) { out({ ok: true, ...r, action_required: 'user' }); return; }
     out({ ok: true, user: r.username, userId: r._id, team: r.team?.teamName, tmbId: r.team?.tmbId });
+    await warmModelCache();
   },
 
   async 'auth whoami'() {
@@ -2122,7 +2157,10 @@ const commands = {
 
     if (!f.brief) {
       console.error('');
-      console.error(`来源：${meta.source === 'cache' ? '账号缓存' : '实时扫描'}`
+      const cost = meta.source === 'cache'
+        ? (lastModelScan?.ageMs != null ? `缓存 ${Math.round(lastModelScan.ageMs / 1000)}s 前` : '账号缓存')
+        : `实时扫描 ${lastModelScan?.appsScanned ?? '?'} 个应用 / ${lastModelScan?.elapsedMs ?? '?'}ms`;
+      console.error(`来源：${cost}`
         + `${meta.scannedAt ? `（${meta.scannedAt}）` : ''}`
         + `｜账号：${meta.account || '默认'}｜实例：${meta.base}`);
       console.error(`缓存位置：${modelCachePath()}（TTL ${modelCacheTtlMs() / 1000}s，--refresh 强制重扫）`);
@@ -2315,6 +2353,7 @@ const commands = {
       nodes = await ensureModelIdHook(nodes, {
         autoFill: !f['no-auto-model'],
         checkExistence: !f['no-model-check'],
+        // 默认走缓存（登录时已预热）；--refresh-model 强制实时重扫
         refresh: !!f['refresh-model'],
       });
     }
