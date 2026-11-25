@@ -24,6 +24,7 @@ import { DEFECTS, localJudge, remoteJudge, reconcile } from '../lib/wf-diff.mjs'
 import { readImportManifest, loadDatasetRoutes, prepareImportJobs, executeTaggedImport, normalizeImportPath, resolveDatasetId, selectManifestRecordsForRoot, applyImportDatasetId, resolveImportStatePath } from '../lib/import-tagged.mjs';
 import { ensureProxyBypass, loopbackBypassed } from '../lib/net-env.mjs';
 import { modelCacheStatus, writeModelCache, readModelCache, clearModelCache, modelCachePath, modelCacheTtlMs } from '../lib/model-catalog.mjs';
+import { validateTagFilter, collectTagFilters, TAG_OPERATORS, FIELD_OPERATORS, TAG_TYPES, UI_TAG_TYPES } from '../lib/tag-filter.mjs';
 
 const out = o => console.log(JSON.stringify(o, null, 2));
 
@@ -680,6 +681,39 @@ function loadWorkflow(file, flags = {}) {
 function lintWorkflow(file, flags = {}) {
   const wf = loadWorkflow(file, flags);
   const v = validateWorkflow({ nodes: wf.nodes, edges: wf.edges, chatConfig: wf.chatConfig });
+
+  // 标签过滤条件（tagFilter）的字段组合校验：tagType / op / valueMode 错一个，
+  // 前端就显示成占位（「选择条件」/值栏空白），服务端不报错 —— 必须在 lint 阶段抓。
+  const tagIssues = [];
+  const wfNodeIds = new Set((wf.nodes || []).map(n => n.nodeId));
+  for (const t of collectTagFilters(wf.nodes)) {
+    const r = validateTagFilter(t.raw, { nodeIds: wfNodeIds });
+    for (const i of r.issues) {
+      tagIssues.push({
+        code: i.code,
+        where: `nodes[${t.nodeId}].${i.where || 'collectionFilterMatch'}`,
+        message: i.message,
+        fix: 'manual',
+        ...(i.suggest ? { suggest: i.suggest } : {}),
+      });
+    }
+    if (t.version && t.version !== r.version) {
+      tagIssues.push({
+        code: 'tag_filter_version_mismatch',
+        where: `nodes[${t.nodeId}].collectionFilterVersion`,
+        message: `collectionFilterVersion=${t.version}，但条件是 ${r.version} 形状（枚举只有 structured / legacy）`,
+        fix: 'manual',
+        suggest: `改成 ${r.version}`,
+      });
+    }
+  }
+  if (tagIssues.length) {
+    v.issues = [...(v.issues || []), ...tagIssues];
+    v.errors = [...(v.errors || []), ...tagIssues.map(i => `${i.where}: ${i.message}`)];
+    v.ok = false;
+    v.next = `${tagIssues.length} 项标签过滤条件写错（服务端不报错但会静默失效）：先看 ${tagIssues[0].where}；`
+      + '拿修正建议：fastgpt ds tag check --file <dsl.json>';
+  }
   const unresolvedModelIds = [];
   for (const n of wf.nodes) {
     for (const inp of n.inputs || []) {
@@ -738,15 +772,48 @@ function fixHintsFor(offenders = []) {
   return [...hints];
 }
 
+/** 本地时间 "YYYY-MM-DD HH:mm:ss"，用作唯一版本名（同名版本会被服务端去重，导致「发布成功但版本没变」） */
+const versionStamp = () => {
+  const d = new Date();
+  const p = n => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+};
+
 /** 提交（草稿或发布）。返回服务端结果，不做 out。 */
 async function deployWorkflow({ appId, nodes, edges, chatConfig, versionName, publish = true }) {
+  // ★ version 字段（如 "v2"）：4.17.4 起 publish 必填。缺了服务端返回 200 但整包被丢弃，
+  //   表现为「wf build 全绿、version/latest 一直是老版本、OpenAPI 跑的是旧参数」。
+  let appVersion = 'v2';
+  try {
+    const d = await client.get(`/api/core/app/detail?appId=${appId}`);
+    appVersion = d.version || 'v2';
+  } catch { /* 读不到就用默认 */ }
   await client.post(`/api/core/app/version/publish?appId=${appId}`, {
-    nodes, edges, chatConfig,
+    nodes, edges, chatConfig, version: appVersion,
     // autoSave 必须为 true：publish 只写 version，画布读的是草稿 app.nodes。
     // 之前写成 !publish（发布时 false），导致「build 成功但画布没变」。
     isPublish: publish, autoSave: true,
-    versionName: versionName || 'v1'
+    versionName: versionName || versionStamp()
   });
+
+  // ★ 发布态校验：同名 versionName 会被去重，publish 返回 200 但 version/latest 不变；
+  //   运行时（OpenAPI chat）读的是发布版，不校验就会出现「build 全绿、跑起来还是旧参数」。
+  if (publish) {
+    try {
+      const latest = await client.get(`/api/core/app/version/latest?appId=${appId}`);
+      const litNodes = latest?.nodes || [];
+      if (litNodes.length !== (nodes || []).length) {
+        fail(`发布未生效：version/latest 有 ${litNodes.length} 个节点，提交了 ${(nodes || []).length} 个`, {
+          subtype: 'publish_not_applied',
+          hint: '服务端按 versionName 去重。传唯一版本名重发：fastgpt wf publish <appId> --name "<时间戳>"',
+          nextCommand: `fastgpt wf publish ${appId}`
+        });
+      }
+    } catch (e) {
+      if (String(e?.message || '').includes('发布未生效')) throw e;
+      /* 读不到就不阻断 */
+    }
+  }
 
   // ★ 回读校验：服务端会静默丢弃「结构不合法」的节点（实测 9→3、37→29），
   //   也会把「类型不匹配的引用值」strip 成 null/[]（如 readFiles 的 fileUrlList 变 []）。
@@ -1836,8 +1903,8 @@ const commands = {
           usingReRank: "是否 Rerank（还需 rerankModelId 指向模型 ObjectId）",
           extensionQuery: "是否用 LLM 扩展检索词（还需 extensionModelId）",
           authTmbId: "true = 按触发成员的权限过滤知识库（4.17+，boolean）",
-          tagFilter: "标签过滤。结构化写法 {logic:'AND'|'OR', open:true, conditions:[{tag,tagType,op,value}]}；也接受老写法 {tags:{标签名:[值]}}（自动置 version=classic）。也接受 JSON 字符串",
-          tagFilterVersion: "structured | classic，一般不用给（按 tagFilter 形状推断）",
+          tagFilter: "标签过滤。结构化写法 {logic:'AND'|'OR', open:true, conditions:[{field?:'tag',tag,tagType,op,valueMode?,value}]}；也接受老写法 {tags:{标签名:[值]}}（自动置 version=legacy）。也接受 JSON 字符串",
+          tagFilterVersion: "structured | legacy，一般不用给（按 tagFilter 形状推断）",
           questionKey: "默认 datasetSearchInput（4.18 只认这个；写 userChatInput 提交时会被 strip，检索问题变空）"
         },
         outputsContract: {
@@ -2673,7 +2740,8 @@ const commands = {
     const d = await client.get(`/api/core/app/detail?appId=${appId}`);
     await client.post(`/api/core/app/version/publish?appId=${appId}`, {
       nodes: d.nodes, edges: d.edges, chatConfig: d.chatConfig,
-      isPublish: true, autoSave: true, versionName: f.name || 'publish'
+      version: d.version || 'v2',   // ★ 必填，缺了整包被丢弃
+      isPublish: true, autoSave: true, versionName: f.name || versionStamp()
     });
     // 发布后回读：服务端会静默剔节点/strip 字段，200 不代表存进去了
     await new Promise(r => setTimeout(r, 1200));
@@ -3956,6 +4024,75 @@ const commands = {
     });
   },
 
+  /**
+   * 校验标签过滤条件（tagFilter / collectionFilterMatch）。
+   *
+   * 三类静默失效在这里变成明确报错 —— 它们都不会让服务端返错，只会让前端显示占位
+   * 或让检索结果不对：
+   *   ① tagType 与标签真实类型不符 → 前端操作符下拉匹配不到（显示「选择条件」）
+   *   ② op 不在该 tagType 的操作符表里（含漏掉 $ 前缀）→ 同样选不上
+   *   ③ valueMode=input 但 array 标签传了字符串 → 值栏空白
+   *
+   * 用法：
+   *   fastgpt ds tag check <datasetId> --filter '<json>'
+   *   fastgpt ds tag check --file wf.json          # 扫文件里所有 datasetSearch 节点
+   */
+  async 'ds tag check'(args, f) {
+    const datasetId = f.datasetId || f['dataset-id'] || args[0];
+    let targets = [];
+
+    if (f.file) {
+      const src = JSON.parse(fs.readFileSync(f.file, 'utf8'));
+      let nodes = src.nodes || [];
+      try { nodes = buildFromDsl(src).nodes; } catch { /* 原生导出格式直接用 */ }
+      targets = collectTagFilters(nodes).map(t => ({ ...t, source: f.file }));
+      if (!targets.length) fail(`${f.file} 里没有带 collectionFilterMatch 的 datasetSearch 节点`);
+    } else if (f.filter) {
+      targets = [{ nodeId: '(cli)', datasetIds: datasetId ? [datasetId] : [], raw: f.filter }];
+    } else {
+      fail("用法: ds tag check <datasetId> --filter '<json>' ｜ ds tag check --file <dsl.json>");
+    }
+
+    // 在线拉真实标签维度：tagType 对不对只有服务端知道
+    const ids = [...new Set([datasetId, ...targets.flatMap(t => t.datasetIds)].filter(Boolean))];
+    const tagMap = {};
+    for (const id of ids) {
+      try { tagMap[id] = await listCollectionTags(id); } catch { tagMap[id] = null; }
+    }
+
+    let isPlus = null;
+    try { const d = await client.get('/api/common/system/getInitData'); isPlus = d?.feConfigs?.isPlus ?? null; } catch {}
+
+    const checks = targets.map(t => {
+      const tags = t.datasetIds?.length
+        ? tagMap[t.datasetIds[0]]
+        : (datasetId ? tagMap[datasetId] : null);
+      const r = validateTagFilter(t.raw, { tags });
+      return {
+        node: t.nodeId,
+        datasets: t.datasetIds,
+        version: r.version,
+        ok: r.ok,
+        issues: r.issues,
+        ...(r.suggested ? { suggested: r.suggested } : {}),
+      };
+    });
+
+    const bad = checks.filter(c => !c.ok);
+    out({
+      ok: bad.length === 0,
+      isPlus,
+      ...(isPlus === false ? { warn: '实例 isPlus=false：标签过滤会被服务端静默忽略（配置正确也不生效）' } : {}),
+      datasets: Object.fromEntries(Object.entries(tagMap).map(([k, v]) => [k, v ? v.map(t => ({ tag: t.tag, tagType: t.tagType })) : '读取失败'])),
+      checks,
+      ...(bad.length
+        ? { hint: '按 suggested 修正 collectionFilterMatch；tagType 必须等于标签真实类型，op 必须在该类型的表里（见 reference）' }
+        : {}),
+      reference: { TAG_OPERATORS, fileFields: FIELD_OPERATORS, tagTypes: TAG_TYPES, uiTagTypes: UI_TAG_TYPES },
+    });
+    if (bad.length) process.exit(2);
+  },
+
   /** 建标签维度（类似建一列） */
   async 'ds tag create'(args, f) {
     const datasetId = f.datasetId || f['dataset-id'] || args[0];
@@ -4610,22 +4747,65 @@ const commands = {
     }
     const text = await res.text();
     // 解析 SSE
+    // detail=true 时服务端会推 flowNodeStatus（含 runningTime / nodeResponse）和 flowResponses，
+    // 之前只取了 answer，节点轨迹里看不到引用数和耗时 —— 验证权限/召回完全瞎猜。
     let answer = '', trace = [];
+    const nodes = [];
+    const nodeMap = new Map();
+    const upsert = (id, patch) => {
+      const k = id || patch.moduleName || patch.name || `n${nodeMap.size}`;
+      const cur = nodeMap.get(k) || { nodeId: k };
+      nodeMap.set(k, { ...cur, ...patch });
+    };
     for (const block of text.split('\n\n')) {
       const m = /^event: (\w+)\ndata: (.+)$/m.exec(block);
       if (!m) continue;
       const [, ev, data] = m;
+      if (process.env.FASTGPT_DEBUG_SSE) {
+        const lim = ev === 'flowResponses' ? 6000 : 300;
+        process.stderr.write(`[sse] ${ev} ${data.slice(0, lim)}\n`);
+      }
       try {
         const j = JSON.parse(data);
-        if (ev === 'flowNodeStatus') trace.push(`${j.status}:${j.name}`);
-        // answer: chatNode 的流式增量；fastAnswer: answerNode 的一次性输出
+        if (ev === 'flowNodeStatus') {
+          trace.push(`${j.status}:${j.name || j.moduleName}`);
+          const ql = j.nodeResponse?.quoteList || j.quoteList;
+          upsert(j.nodeId, {
+            moduleName: j.moduleName || j.name,
+            status: j.status,
+            runningTime: j.runningTime,
+            totalPoints: j.totalPoints,
+            error: j.error || j.nodeResponse?.error,
+            quotes: Array.isArray(ql) ? ql.length : undefined,
+            // 搜索节点关键输出：实际拼接进 prompt 的引用条数
+            quoteTextLen: j.nodeResponse?.quoteQA != null ? String(j.nodeResponse.quoteQA).length : undefined
+          });
+        }
+        // flowResponses：整包节点结果（含 quoteList），取引用数最可靠
+        if (ev === 'flowResponses' && Array.isArray(j)) {
+          for (const n of j) {
+            upsert(n.nodeId, {
+              moduleName: n.moduleName,
+              runningTime: n.runningTime,
+              error: n.error,
+              quotes: Array.isArray(n.quoteList) ? n.quoteList.length : undefined
+            });
+          }
+        }
         if (ev === 'answer' || ev === 'fastAnswer') {
           answer += j.choices?.[0]?.delta?.content || '';
         }
       } catch {}
     }
+    const nodeList = [...nodeMap.values()];
     out(withNotice(
-      { ok: true, trace, answer },
+      {
+        ok: true,
+        trace,
+        // 节点级明细：耗时 / 引用数 / 报错，验证召回与权限靠这个
+        ...(nodeList.length ? { nodes: nodeList } : {}),
+        answer
+      },
       !answer ? Notice.emptyAnswer(appId) : null
     ));
   },
@@ -4771,6 +4951,8 @@ const commands = {
           '— 集合（文档）标签（商业版 v4.17.1+）—',
           'collections <datasetId> [--tag 文档分类=合同审核]   输出已含 tags 字段；--tag 按标签筛当前页',
           'tag list <datasetId>                          列全部标签维度',
+          'tag check <datasetId> --filter \'<json>\'        校验标签过滤条件（tagType/op/valueMode 写错会静默失效）',
+          'tag check --file wf.json                      扫文件里所有 datasetSearch 节点',
           'tag create <datasetId> --tag 名 [--type string|number|datetime|array]',
           'tag set <datasetId> <collectionId> --tag 名 --value 值   打标（或 --pairs "A=B,C=D"）',
           'tag batch <datasetId> --ids a,b --mode add|remove --tag 名 [--value 值] [--append]',

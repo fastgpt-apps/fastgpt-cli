@@ -36,9 +36,9 @@ test('tagFilter 结构化写法：序列化成 JSON 字符串，version=structur
   assert.equal(n.inputs.find(i => i.key === 'collectionFilterVersion').value, 'structured');
 });
 
-test('tagFilter 老写法（tags 对象）自动推断 version=classic', () => {
+test('tagFilter 老写法（tags 对象）自动推断 version=legacy（枚举值不是 classic）', () => {
   const n = node.datasetSearch('n_s', { datasets: ds, question: q, tagFilter: { tags: { 用户组: ['张三'] } } });
-  assert.equal(n.inputs.find(i => i.key === 'collectionFilterVersion').value, 'classic');
+  assert.equal(n.inputs.find(i => i.key === 'collectionFilterVersion').value, 'legacy');
   assert.deepEqual(JSON.parse(n.inputs.find(i => i.key === 'collectionFilterMatch').value), { tags: { 用户组: ['张三'] } });
 });
 
