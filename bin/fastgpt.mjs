@@ -146,7 +146,7 @@ const COMMAND_DOC = {
     usage: 'fastgpt wf build <file> [--dry-run] [--no-inline-consts] [--no-ui-check] [--appId <id>]',
     about: '规范化 + 校验 + 提交发布。默认会自动内联 canEdit 常量。',
     flags: {
-      '--dry-run': '只校验不写库（仍然需要登录，因为要验证 modelId/datasetId 真实性）',
+      '--dry-run': '同 wf check（保留兼容）；新写法直接用 fastgpt wf check <file>',
       '--no-inline-consts': '关闭 canEdit 常量自动内联',
       '--appId <id>': '文件里没有 appId 时用它',
       '--no-model-check': '跳过 modelId 存在性校验（只校验 24 位格式，跨实例迁移时可能要用）',
@@ -154,7 +154,7 @@ const COMMAND_DOC = {
       '--quiet': '关闭 stderr 阶段进度（默认每阶段一行，agent 据此判断「在跑」还是「卡死」）'
     },
     output: 'ok / appId / nodes / edges / publish / warnings',
-    examples: ['fastgpt wf build fixed.json --dry-run']
+    examples: ['fastgpt wf build fixed.json', 'fastgpt wf check fixed.json   # 只校验不落库']
   },
   'wf check': {
     usage: 'fastgpt wf check <file> [--appId <id>] [--refresh-model]',

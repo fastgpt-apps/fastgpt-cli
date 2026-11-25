@@ -55,7 +55,7 @@ fastgpt auth scan
 
 ## 能做什么
 
-46 个命令，覆盖 FastGPT 的完整生命周期。
+80+ 个命令，覆盖 FastGPT 的完整生命周期（数量会增长，以 `fastgpt help --brief` 为准）。
 
 | 组 | 命令数 | 能力 |
 |---|---|---|
@@ -63,13 +63,13 @@ fastgpt auth scan
 | `auth` | 4 | 密码登录、扫码登录、状态、登出 |
 | `model` | 2 | 提取真实 modelId、列出模型 |
 | `app` | 7 | 创建、列表、详情、更新、删除、复制 |
-| `wf` | 10 | `build` / `lint` / `verify` / `diff` / `check-run` / `versions` / `ruleset` / `get` / `validate` / `publish` |
+| `wf` | 11 | `check`（只校验）/ `build` / `lint` / `verify` / `diff` / `check-run` / `versions` / `ruleset` / `get` / `validate` / `publish` |
 | `ds` | 31 | 知识库、集合、文档、QA、训练、检索、权限、集合标签 |
 | `perm` | 6 | 成员、权限、协作者 |
 | `chat` | 1 | 运行对话，支持 SSE 流式和节点轨迹 |
 | `apikey` | 1 | 创建 API Key |
 
-> 上表共 **71 条**命令（含 `start` / `schema` / `find` / `tool` / `agent` / `clean` 等单条组）。`fastgpt help <组>` 可逐层下钻到每条命令的参数。
+> 上表是分组概览（含 `start` / `schema` / `find` / `tool` / `agent` / `clean` 等单条组）。各组命令数随版本增长，**准确清单以 `fastgpt help --brief` 为准**；`fastgpt help <组>` 可逐层下钻到每条命令的参数。
 
 ```bash
 fastgpt help                    # 全部命令
@@ -150,8 +150,8 @@ cat > wf.json <<'EOF'
 }
 EOF
 
-# 4. 先干跑（验证 modelId / datasetId 真实存在）
-fastgpt wf build wf.json --dry-run
+# 4. 先只校验（验证 modelId / datasetId 在当前实例真实存在）
+fastgpt wf check wf.json
 
 # 5. 部署并发布（DSL 里没写 appId 时会自动新建应用，输出 autoCreated+appId）
 fastgpt wf build wf.json
@@ -172,7 +172,7 @@ fastgpt wf verify export.json --inline-consts \
 七步串成一条，**默认在影子应用上跑，跑完自动删除**（`--appId` 才写入生产，`--keep` 保留影子）：
 
 ```
-lint → target(影子) → validate+dryrun → deploy → diff → run → (ui) → cleanup
+lint → target(影子) → validate → deploy → diff → run → (ui) → cleanup
 ```
 
 ```json
@@ -205,7 +205,7 @@ lint → target(影子) → validate+dryrun → deploy → diff → run → (ui)
 
 ```bash
 fastgpt wf lint export.json --fix fixed.json --inline-consts   # 65 项自动修复，0 error
-fastgpt wf build fixed.json --dry-run
+fastgpt wf check fixed.json                                    # 只校验不落库
 ```
 
 `--inline-consts` 会把 code 节点里「`canEdit` 动态输入存常量」的情况内联进代码并删掉输入项
@@ -486,7 +486,7 @@ handle 格式错、modelId 格式错、多 answer 重复引用、HTTP 字段名�
 撞上死路后，CLI 写本地阻断状态，后续所有相关命令都返回同一提示：
 
 ```bash
-$ fastgpt wf build wf.json --dry-run
+$ fastgpt wf check wf.json
 {"error": {"subtype": "model_id_unavailable", "dead_end": true}}
 
 $ fastgpt app create --name test        # 换命令也没用
@@ -515,14 +515,15 @@ $ fastgpt app create --name test        # 换命令也没用
 覆盖 9 种场景：`dry_run_verified` / `training_async` / `empty_result` / `empty_answer` /
 `app_created` / `plugin_published` / `not_published` / `collection_permission_disabled` / `low_quota`。
 
-### `wf lint` 与 `wf build --dry-run`
+### `wf lint` 与 `wf check`
 
 ```
-wf lint              纯离线语法检查。不需要登录，不验证 ID 真实性。
-                     输出 lintOnly: true —— 明确说明只代表"语法对"
+wf lint     纯离线语法检查。不需要登录，不验证 ID 真实性。
+            输出 lintOnly: true —— 明确说明只代表"语法对"
 
-wf build --dry-run   必须登录。验证 modelId 存在于当前团队、datasetId 真的存在。
-                     输出 dry_run_verified + 下一步提示
+wf check    必须登录。验证 modelId 存在于当前团队、datasetId 真的存在。
+            不建应用、不写草稿、不发布。输出 dry_run_verified + 下一步提示
+            （等价于旧的 wf build --dry-run，那个写法保留兼容）
 ```
 
 故意不提供"完全离线也能 build"的路径，避免用占位符产出"看起来成功"的假象。
