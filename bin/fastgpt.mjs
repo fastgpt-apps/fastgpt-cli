@@ -23,6 +23,7 @@ import { compareRuleset, calibrateRuleset, DIAGNOSTIC_CODES } from '../lib/rules
 import { DEFECTS, localJudge, remoteJudge, reconcile } from '../lib/wf-diff.mjs';
 import { readImportManifest, loadDatasetRoutes, prepareImportJobs, executeTaggedImport, normalizeImportPath, resolveDatasetId, selectManifestRecordsForRoot, applyImportDatasetId, resolveImportStatePath } from '../lib/import-tagged.mjs';
 import { ensureProxyBypass, loopbackBypassed } from '../lib/net-env.mjs';
+import { modelCacheStatus, writeModelCache, readModelCache, clearModelCache, modelCachePath, modelCacheTtlMs } from '../lib/model-catalog.mjs';
 
 const out = o => console.log(JSON.stringify(o, null, 2));
 
@@ -113,7 +114,9 @@ const COMMAND_DOC = {
     flags: {
       '--dry-run': '只校验不写库（仍然需要登录，因为要验证 modelId/datasetId 真实性）',
       '--no-inline-consts': '关闭 canEdit 常量自动内联',
-      '--appId <id>': '文件里没有 appId 时用它'
+      '--appId <id>': '文件里没有 appId 时用它',
+      '--no-model-check': '跳过 modelId 存在性校验（只校验 24 位格式，跨实例迁移时可能要用）',
+      '--refresh-model': '不用 modelId 缓存，强制重扫本实例的可用 modelId'
     },
     output: 'ok / appId / nodes / edges / publish / warnings',
     examples: ['fastgpt wf build fixed.json --dry-run']
@@ -127,6 +130,8 @@ const COMMAND_DOC = {
       '--variables <json>': '跑运行时用的入参',
       '--ui-cmd <cmd>': '外挂前端校验命令，{appId} 会被替换（默认已内置画布校验，一般不需要）',
       '--no-ui-check': '跳过内置画布渲染校验（不推荐：跳过会漏掉「服务端能跑、界面全错」的问题）',
+      '--no-model-check': '跳过 modelId 存在性校验（只校验 24 位格式）',
+      '--refresh-model': '不用 modelId 缓存，强制重扫',
       '--keep': '保留影子应用便于排查'
     },
     output: 'verdict:all_passed | {ok:false, failedAt, hint, steps}',
@@ -364,8 +369,21 @@ const readApiKey = (explicitKey, explicitFile) => {
 // ---------- modelId 预检 hook ----------
 const MODEL_ID_RE = /^[0-9a-f]{24}$/i;
 
-/** 扫描团队应用，收集可用 modelId */
-async function scanModelIds() {
+/** 最近一次 modelId 扫描的结果元数据（供 build/verify 的输出里带上，agent 不用猜） */
+let lastModelScan = null;
+
+/**
+ * 扫描团队应用，收集可用 modelId。
+ * 先查账号级缓存（<HOME>/models.json）：命中则不触网；refresh=true 强制重扫。
+ */
+async function scanModelIds({ refresh = false } = {}) {
+  const base = getBase();
+  const cache = modelCacheStatus({ base, refresh });
+  if (cache.hit) {
+    lastModelScan = { source: 'cache', base, scannedAt: cache.scannedAt, ageMs: cache.ageMs, count: cache.models.length };
+    return cache.models;
+  }
+
   const apps = await client.post('/api/core/app/listV2', { parentId: null, searchKey: '' });
   const list = apps.list || apps || [];
   const found = [];
@@ -385,116 +403,143 @@ async function scanModelIds() {
       }
     } catch {}
   }
+
+  // 只缓存成功的扫描（found 为空也缓存：说明这个团队确实没配模型，避免每次重扫 20+ 应用）
+  const entry = writeModelCache(base, found);
+  lastModelScan = { source: 'live', base, scannedAt: entry.scannedAt, count: found.length, cacheSkipped: cache.reason };
   return found;
 }
 
 /** 纯静态检查：不触网，只列出问题，不阻断 */
 /**
- * 真实部署前的 modelId 检查（会触网）。
- *   有候选 → 自动填充或校验
- *   无候选 → 打印引导并中断
- *   假值(全零/未见过) → 拒绝
+ * 部署前的 modelId 预检（会触网，带账号级缓存）。
+ *   占位/空值    → 从本实例候选自动填充（--no-auto-model 则只列候选）
+ *   本实例不存在 → model_id_not_in_instance（跨账号导出的 DSL 会撞这条）
+ *   团队没配模型 → model_id_unavailable（仅在需要填充时阻断）
+ *   扫不到候选   → 跳过存在性校验并显式告知（不能把权限/网络问题当成数据错误）
+ * 逃生阀：--no-model-check 只校验格式，--refresh-model 强制重扫缓存
  */
-async function ensureModelIdHook(nodes, { autoFill = true } = {}) {
-  const isPlaceholder = v => typeof v === 'string' && (/^\s*$/.test(v) || /^<.*>$/.test(v));
-  const bad = [];
+async function ensureModelIdHook(nodes, { autoFill = true, checkExistence = true, refresh = false } = {}) {
+  // 收集所有 modelId 槽位（Array = 引用型，放行）
+  const slots = [];
   for (const n of nodes) {
     for (const inp of n.inputs || []) {
-      if (inp.key !== 'modelId') continue;
-      const v = inp.value;
-      if (typeof v === 'string' && MODEL_ID_RE.test(v)) {
-        if (/^0+$/.test(v)) { bad.push({ node: n.nodeId, value: v, fake: true }); }
-        continue;  // 其它格式合法的先放行，稍后与真实候选比对
-      }
-      if (Array.isArray(v)) continue;                              // 引用型
-      bad.push({ node: n.nodeId, value: v });
+      if (inp.key === 'modelId') slots.push({ node: n.nodeId, value: inp.value });
     }
   }
-  if (!bad.length) return nodes;
+  if (!slots.length) return nodes;
 
-  const unique = [...new Set(bad.map(b => String(b.value)))];
-  console.error('');
-  console.error('⚠️  检测到 modelId 无效');
-  console.error(`   节点: ${bad.map(b => b.node).join(', ')}`);
-  console.error(`   当前值: ${unique.map(v => v || '(空)').join(', ')}`);
-  console.error('');
-  console.error('   FastGPT 的 modelId 必须是 24 位 ObjectId，且只能从已配置模型的应用中获取。');
-  console.error('');
+  const isObjId = v => typeof v === 'string' && MODEL_ID_RE.test(v);
+  const invalid = slots.filter(s => !isObjId(s.value) && !Array.isArray(s.value));
+
+  // 没有非法值且不用做存在性校验 → 完全不触网
+  if (!invalid.length && !checkExistence) return nodes;
 
   let candidates = [];
-  try { candidates = await scanModelIds(); } catch {}
-
-  if (!candidates.length) {
-    const err = cliError('model_id_unavailable');
-    // 写入强制停止层：后续相关命令都会直接返回同一提示
-    setBlock({
-      code: 'model_id_unavailable',
-      message: err.message,
-      hint: err.hint,
-      forbidden: err.forbidden,
-      mustEndTurn: true,
-      resolvedBy: err.resolvedBy
-    });
-    console.error('');
-    console.error('❌ ' + err.message);
-    console.error('');
-    console.error(err.hint);
-    console.error('');
-    console.error('⛔ ' + err.forbidden);
-    console.error('');
-    out(err.toEnvelope());
-    process.exit(exitCodeFor(err));
+  try {
+    candidates = await scanModelIds({ refresh });
+  } catch (e) {
+    // 需要填充却没候选来源 → 原样抛出；只是存在性校验 → 放行（否则网络抖一下就挡住 deploy）
+    if (invalid.length) throw e;
+    console.error(`⚠️  modelId 存在性校验已跳过：扫描可用 modelId 失败（${e.message}）`);
+    lastModelScan = { source: 'error', reason: e.message, checked: false };
+    return nodes;
   }
-
-  if (!autoFill) {
-    console.error('可用 modelId：');
-    candidates.forEach(c => console.error(`  ${c.modelId}  (来自应用「${c.fromApp}」)`));
-    console.error('');
-    console.error('请填入 DSL 的 modelId 字段后重试。');
-    process.exit(3);
-  }
-
-  // 识别 DSL 里的格式合法但团队中不存在的 modelId（伪造值）
   const known = new Set(candidates.map(c => c.modelId));
-  const forged = [];
-  for (const n of nodes) {
-    for (const inp of n.inputs || []) {
-      if (inp.key !== 'modelId') continue;
-      const v = inp.value;
-      if (typeof v === 'string' && MODEL_ID_RE.test(v) && !known.has(v)) {
-        forged.push({ node: n.nodeId, value: v });
+
+  // ---------- 1) 占位/空值 ----------
+  if (invalid.length) {
+    const unique = [...new Set(invalid.map(b => String(b.value)))];
+    console.error('');
+    console.error('⚠️  检测到 modelId 无效');
+    console.error(`   节点: ${invalid.map(b => b.node).join(', ')}`);
+    console.error(`   当前值: ${unique.map(v => v || '(空)').join(', ')}`);
+    console.error('');
+    console.error('   FastGPT 的 modelId 必须是 24 位 ObjectId，且只能从已配置模型的应用中获取。');
+    console.error('');
+
+    if (!candidates.length) {
+      const err = cliError('model_id_unavailable');
+      setBlock({
+        code: 'model_id_unavailable',
+        message: err.message,
+        hint: err.hint,
+        forbidden: err.forbidden,
+        mustEndTurn: true,
+        resolvedBy: err.resolvedBy
+      });
+      console.error('');
+      console.error('❌ ' + err.message);
+      console.error('');
+      console.error(err.hint);
+      console.error('');
+      console.error('⛔ ' + err.forbidden);
+      console.error('');
+      out(err.toEnvelope());
+      process.exit(exitCodeFor(err));
+    }
+
+    if (!autoFill) {
+      console.error('可用 modelId：');
+      candidates.forEach(c => console.error(`  ${c.modelId}  (来自应用「${c.fromApp}」)`));
+      console.error('');
+      console.error('请填入 DSL 的 modelId 字段后重试。');
+      process.exit(3);
+    }
+
+    const pick = candidates[0].modelId;
+    for (const n of nodes) {
+      for (const inp of n.inputs || []) {
+        if (inp.key === 'modelId' && !isObjId(inp.value) && !Array.isArray(inp.value)) inp.value = pick;
       }
     }
-  }
-  if (forged.length) {
-    const err = cliError('model_id_forged', {
-      details: { forged, available: candidates.map(c => ({ modelId: c.modelId, fromApp: c.fromApp })) }
-    });
+    console.error(`✓ 已自动填充 modelId: ${pick}  (来自应用「${candidates[0].fromApp}」)`);
     console.error('');
-    console.error('❌ ' + err.message);
-    forged.forEach(x => console.error(`   ${x.node}: ${x.value}`));
-    console.error('');
-    console.error('   可用值：');
-    candidates.forEach(c => console.error(`   ${c.modelId}  (来自应用「${c.fromApp}」)`));
-    console.error('');
-    console.error('⛔ ' + err.forbidden);
-    console.error('');
-    out(err.toEnvelope());
-    process.exit(exitCodeFor(err));
   }
 
-  const pick = candidates[0].modelId;
-  for (const n of nodes) {
-    for (const inp of n.inputs || []) {
-      if (inp.key === 'modelId' && !(typeof inp.value === 'string' && MODEL_ID_RE.test(inp.value)) && !Array.isArray(inp.value)) {
-        inp.value = pick;
+  // ---------- 2) 存在性校验：格式合法 ≠ 本实例认 ----------
+  if (checkExistence) {
+    if (!known.size) {
+      // 扫不到候选（团队没配模型 / 无权限读应用详情）→ 无法判定，放行但说清
+      console.error('⚠️  本实例没有扫描到任何可用 modelId（团队里没有应用配过模型，或无权限读取应用详情）');
+      console.error('   已跳过 modelId 存在性校验。若部署后报 Model unavailable，先跑 fastgpt model id --refresh');
+      console.error('');
+      lastModelScan = { ...(lastModelScan || {}), checked: false, reason: 'no_candidates' };
+    } else {
+      const unknown = slots
+        .filter(s => isObjId(s.value) && !known.has(s.value))
+        .map(s => ({ node: s.node, value: s.value }));
+      if (unknown.length) {
+        const err = cliError('model_id_not_in_instance', {
+          details: {
+            unknown,
+            account: ACCOUNT.name || null,
+            base: getBase(),
+            available: candidates.map(c => ({ modelId: c.modelId, fromApp: c.fromApp })),
+            scannedAt: lastModelScan?.scannedAt || null,
+            skipFlag: '确认无误要跳过校验：加 --no-model-check'
+          }
+        });
+        console.error('');
+        console.error('❌ ' + err.message);
+        unknown.forEach(x => console.error(`   ${x.node}: ${x.value}`));
+        console.error('');
+        console.error(`   当前实例（${getBase()}${ACCOUNT.name ? ` / 账号 ${ACCOUNT.name}` : ''}）可用值：`);
+        candidates.slice(0, 8).forEach(c => console.error(`   ${c.modelId}  (来自应用「${c.fromApp}」)`));
+        console.error('');
+        console.error(err.hint);
+        console.error('⛔ ' + err.forbidden);
+        console.error('');
+        out(err.toEnvelope());
+        process.exit(exitCodeFor(err));
       }
+      lastModelScan = { ...(lastModelScan || {}), checked: true, known: known.size };
     }
   }
-  console.error(`✓ 已自动填充 modelId: ${pick}  (来自应用「${candidates[0].fromApp}」)`);
-  console.error('');
+
   return nodes;
 }
+
 
 
 // ---------- 内在参数自动调整 ----------
@@ -1616,8 +1661,11 @@ const commands = {
     let modelIds = [];
     if (me) {
       try { modelIds = await scanModelIds(); } catch {}
+      const scanSrc = lastModelScan?.source === 'cache'
+        ? `，缓存于 ${lastModelScan.scannedAt || '未知时间'}（--refresh-model 可重扫）`
+        : '（实时扫描）';
       add('可用模型', modelIds.length > 0,
-        modelIds.length ? `${modelIds.length} 个可提取的 modelId` : '没有任何应用配置过模型',
+        modelIds.length ? `${modelIds.length} 个可提取的 modelId${scanSrc}` : '没有任何应用配置过模型',
         modelIds.length ? null : '在 WebUI 任意应用中拖入「AI 对话」节点并选模型后保存，再运行 fastgpt model id');
     } else {
       add('可用模型', false, '跳过（未登录）', 'fastgpt init');
@@ -2043,28 +2091,14 @@ const commands = {
    */
   async 'model id'(args, f) {
     const want = f.name;   // 可选：按模型名筛选
-    const apps = await client.post('/api/core/app/listV2', { parentId: null, searchKey: '' });
-    const list = apps.list || apps || [];
-    const found = [];
-    const seen = new Set();
-
-    for (const a of list) {
-      if (!['advanced', 'simple', 'chatAgent'].includes(a.type)) continue;
-      try {
-        const d = await client.get(`/api/core/app/detail?appId=${a._id}`);
-        for (const n of d.nodes || []) {
-          for (const inp of n.inputs || []) {
-            if (inp.key !== 'modelId') continue;
-            const v = inp.value;
-            if (typeof v !== 'string' || !/^[0-9a-f]{24}$/i.test(v)) continue;
-            if (seen.has(v)) continue;
-            seen.add(v);
-            found.push({ modelId: v, fromApp: a.name, appId: a._id, node: n.nodeId });
-          }
-        }
-      } catch { /* 单个应用读取失败不影响整体 */ }
-    }
-
+    // 走账号级缓存（<HOME>/models.json）：命中则零 HTTP，--refresh 强制重扫
+    const found = await scanModelIds({ refresh: !!f.refresh });
+    const meta = {
+      source: lastModelScan?.source || 'live',
+      scannedAt: lastModelScan?.scannedAt || null,
+      account: ACCOUNT.name || null,
+      base: getBase(),
+    };
     if (!found.length) {
       out({
         ok: false,
@@ -2083,7 +2117,33 @@ const commands = {
 
     // 成功拿到 modelId → 解除阻断
     clearBlock();
-    out(want ? found.filter(x => x.modelId === want) : found);
+    const rows = want ? found.filter(x => x.modelId === want) : found;
+    out(rows);
+
+    if (!f.brief) {
+      console.error('');
+      console.error(`来源：${meta.source === 'cache' ? '账号缓存' : '实时扫描'}`
+        + `${meta.scannedAt ? `（${meta.scannedAt}）` : ''}`
+        + `｜账号：${meta.account || '默认'}｜实例：${meta.base}`);
+      console.error(`缓存位置：${modelCachePath()}（TTL ${modelCacheTtlMs() / 1000}s，--refresh 强制重扫）`);
+    }
+  },
+
+  /** 清掉本账号的 modelId 缓存（下次用到时重扫） */
+  async 'model clear-cache'() {
+    const existed = !!readModelCache();
+    const removed = clearModelCache();
+    out({
+      ok: true,
+      removed,
+      existed,
+      path: modelCachePath(),
+      account: ACCOUNT.name || null,
+      base: getBase(),
+      note: removed
+        ? '已清掉本账号缓存，下次 model id / wf build 会重新扫描（每个应用一次请求）'
+        : '本来就没有缓存',
+    });
   },
 
   // ===== 应用 =====
@@ -2252,7 +2312,11 @@ const commands = {
 
     // dry-run 和真实部署走同一套校验（都要验证 modelId 真实性）
     if (!f['no-model-hook']) {
-      nodes = await ensureModelIdHook(nodes, { autoFill: !f['no-auto-model'] });
+      nodes = await ensureModelIdHook(nodes, {
+        autoFill: !f['no-auto-model'],
+        checkExistence: !f['no-model-check'],
+        refresh: !!f['refresh-model'],
+      });
     }
 
     const v = validateWorkflow({ nodes, edges, chatConfig });
@@ -2653,7 +2717,13 @@ const commands = {
         });
       }
 
-      if (!f['no-model-hook']) nodes = await ensureModelIdHook(nodes, { autoFill: !f['no-auto-model'] });
+      if (!f['no-model-hook']) {
+        nodes = await ensureModelIdHook(nodes, {
+          autoFill: !f['no-auto-model'],
+          checkExistence: !f['no-model-check'],
+          refresh: !!f['refresh-model'],
+        });
+      }
       const v = validateWorkflow({ nodes, edges, chatConfig });
       if (!v.ok) { push('validate', false, { errors: v.errors }); stop('validate', v.next, { issues: v.issues }); }
       const refs = await verifyDatasetRefs(nodes);
@@ -4512,7 +4582,7 @@ const commands = {
         ],
         info: ['环境快照（人类可读）：用户/团队/配额/资源/能力', 'info --deep  含工作流与知识库明细', 'info --json  输出结构化数据（给 agent）'],
         auth: ['login [--user --pass]（无参数进入交互引导）', 'scan [--no-wait]（打开浏览器扫码）', 'scan --wait --session-id <id>（第二轮确认）', 'whoami', 'logout'],
-        model: ['list [--type llm]', 'id  （从已有应用提取 modelId）'],
+        model: ['list [--type llm]', 'id [--refresh]  （从已有应用提取 modelId，带账号级缓存）', 'clear-cache  （清掉本账号的 modelId 缓存，下次命令强制重扫）'],
         app: ['list', 'create --name --type [--folder <folderAppId>]', 'detail <appId>', 'share create --appId --name --type share|iframe|apikey', 'share list --appId', 'share delete <_id>'],
         wf: [
           'build <dsl.json|原生导出.json> [--dry-run]   需要登录；构建前自动规范化（含 canEdit 常量内联）',
