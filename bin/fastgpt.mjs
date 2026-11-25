@@ -26,6 +26,7 @@ import { ensureProxyBypass, loopbackBypassed } from '../lib/net-env.mjs';
 import { modelCacheStatus, writeModelCache, readModelCache, clearModelCache, modelCachePath, modelCacheTtlMs } from '../lib/model-catalog.mjs';
 import { validateTagFilter, collectTagFilters, TAG_OPERATORS, FIELD_OPERATORS, TAG_TYPES, UI_TAG_TYPES } from '../lib/tag-filter.mjs';
 import { publishRequestBodies } from '../lib/app-publish.mjs';
+import { createProgress } from '../lib/progress.mjs';
 
 const out = o => console.log(JSON.stringify(o, null, 2));
 
@@ -148,7 +149,8 @@ const COMMAND_DOC = {
       '--no-inline-consts': '关闭 canEdit 常量自动内联',
       '--appId <id>': '文件里没有 appId 时用它',
       '--no-model-check': '跳过 modelId 存在性校验（只校验 24 位格式，跨实例迁移时可能要用）',
-      '--refresh-model': '忽略 modelId 缓存，实时重扫本实例（登录时已自动预热）'
+      '--refresh-model': '忽略 modelId 缓存，实时重扫本实例（登录时已自动预热）',
+      '--quiet': '关闭 stderr 阶段进度（默认每阶段一行，agent 据此判断「在跑」还是「卡死」）'
     },
     output: 'ok / appId / nodes / edges / publish / warnings',
     examples: ['fastgpt wf build fixed.json --dry-run']
@@ -164,6 +166,7 @@ const COMMAND_DOC = {
       '--no-ui-check': '跳过内置画布渲染校验（不推荐：跳过会漏掉「服务端能跑、界面全错」的问题）',
       '--no-model-check': '跳过 modelId 存在性校验（只校验 24 位格式）',
       '--refresh-model': '忽略 modelId 缓存，实时重扫本实例',
+      '--quiet': '关闭 stderr 阶段进度',
       '--keep': '保留影子应用便于排查'
     },
     output: 'verdict:all_passed | {ok:false, failedAt, hint, steps}',
@@ -179,8 +182,12 @@ const COMMAND_DOC = {
   'wf check-run': {
     usage: 'fastgpt wf check-run <appId> [-q <问题>] [--variables \'{...}\'] [--verbose]',
     about: '真跑一次 OpenAPI，抓「变量没替换」。默认输出摘要，--verbose 才展开每个节点。',
-    flags: { '--variables <json>': '全局变量入参', '--verbose': '输出完整节点轨迹' },
-    output: 'ok / Status / domains / unresolvedVariables',
+    flags: {
+      '--variables <json>': '全局变量入参',
+      '--verbose': '输出完整节点轨迹（含每节点 sources：引用来源文件名+命中条数）',
+      '--quiet': '关闭 stderr 进度（默认打印「调用中/返回」两行）'
+    },
+    output: 'ok / Status / contentLength / domains / unresolvedVariables',
     examples: ['fastgpt wf check-run 6ae0... --variables \'{"RequestId":"<uuid>"}\'']
   },
   'wf versions': { usage: 'fastgpt wf versions <appId>', about: '草稿 / version/latest / 各版本指纹对比。', flags: {}, output: 'rows[] / consistent', examples: [] },
@@ -781,6 +788,25 @@ const versionStamp = () => {
 };
 
 /** 提交（草稿或发布）。返回服务端结果，不做 out。 */
+/**
+ * 发布后回读：轮询到节点数符合预期或超时。
+ * 以前这里固定 sleep 1200ms —— 既慢（服务端 300ms 就绪也要等满）又不保证
+ * （慢实例上 1200ms 还没写完，读到旧数据后 diff 会误报一堆 strip）。
+ */
+async function waitForStoredWorkflow(appId, { expectNodes = null, timeoutMs = 4000, intervalMs = 300 } = {}) {
+  const deadline = Date.now() + timeoutMs;
+  const t0 = Date.now();
+  let saved = null;
+  let attempts = 0;
+  while (Date.now() < deadline) {
+    attempts++;
+    try { saved = await client.get(`/api/core/app/detail?appId=${appId}`); } catch { saved = null; }
+    if (saved && (expectNodes === null || (saved.nodes || []).length === expectNodes)) break;
+    await new Promise(r => setTimeout(r, intervalMs));
+  }
+  return { saved, attempts, ms: Date.now() - t0, matched: !!saved && (expectNodes === null || (saved.nodes || []).length === expectNodes) };
+}
+
 async function deployWorkflow({ appId, nodes, edges, chatConfig, versionName, publish = true }) {
   // ★ version 字段（如 "v2"）：4.17.4 起 publish 必填。缺了服务端返回 200 但整包被丢弃，
   //   表现为「wf build 全绿、version/latest 一直是老版本、OpenAPI 跑的是旧参数」。
@@ -822,9 +848,8 @@ async function deployWorkflow({ appId, nodes, edges, chatConfig, versionName, pu
   // ★ 回读校验：服务端会静默丢弃「结构不合法」的节点（实测 9→3、37→29），
   //   也会把「类型不匹配的引用值」strip 成 null/[]（如 readFiles 的 fileUrlList 变 []）。
   //   publish 返回 200 不代表存进去了，必须回读比对。
-  await new Promise(r => setTimeout(r, 1200));
-  let saved = null;
-  try { saved = await client.get(`/api/core/app/detail?appId=${appId}`); } catch { /* 读不到就不校验 */ }
+  const readback = await waitForStoredWorkflow(appId, { expectNodes: (nodes || []).length });
+  const saved = readback.saved;
   if (saved) {
     // 字段级：哪些输入的值被 strip 掉了
     try {
@@ -875,7 +900,7 @@ async function deployWorkflow({ appId, nodes, edges, chatConfig, versionName, pu
     }
   }
 
-  return { appId };
+  return { appId, saved, readback };
 }
 
 /**
@@ -1024,7 +1049,11 @@ async function runWorkflowOnce({ appId, key, variables, question = 'hello', chat
       break;
     } catch (e) {
       lastErr = e;
-      if (attempt < 2) await new Promise(r => setTimeout(r, 1500 * (attempt + 1)));
+      if (attempt < 2) {
+        // 影子应用刚建好时常见：服务端还没就绪。打出来，别让 agent 以为卡死
+        process.stderr.write(`· 运行时请求失败（${e.message}），${1500 * (attempt + 1)}ms 后重试 ${attempt + 1}/2\n`);
+        await new Promise(r => setTimeout(r, 1500 * (attempt + 1)));
+      }
     }
   }
   if (!res) {
@@ -2362,10 +2391,29 @@ const commands = {
 
   async 'app delete'(args, f) {
     const appId = f.appId || args[0];
-    if (!appId) fail('用法: app delete <appId>');
-    const ids = String(appId).split(',');
-    const deleted = await client.del(`/api/core/app/del?appId=${ids.join(',')}`);
-    out({ ok: true, deleted: Array.isArray(deleted) ? deleted : ids });
+    if (!appId) fail('用法: app delete <appId>[,<appId2>...]');
+    // 服务端 appId 是 zod 24 位 ObjectId：逗号串会报「Invalid string」，
+    // 所以多个 id 只能逐个删（以前拼成 ?appId=a,b 直接 400，多删静默失败）。
+    const ids = String(appId).split(',').map(x => x.trim()).filter(Boolean);
+    const invalid = ids.filter(x => !/^[0-9a-f]{24}$/i.test(x));
+    if (invalid.length) fail(`appId 不是 24 位 ObjectId：${invalid.join(', ')}`, { subtype: 'bad_usage' });
+    const deleted = [];
+    const failed = [];
+    for (const id of ids) {
+      try {
+        await client.del(`/api/core/app/del?appId=${id}`);
+        deleted.push(id);
+      } catch (e) {
+        failed.push({ appId: id, error: e?.message || String(e) });
+      }
+    }
+    out({
+      ok: failed.length === 0,
+      deleted,
+      ...(failed.length ? { failed } : {}),
+      ...(ids.length > 1 ? { note: '多个 appId 逐个删除，失败项见 failed' } : {}),
+    });
+    if (failed.length) process.exit(1);
   },
 
   async 'app detail'(args, f) {
@@ -2463,6 +2511,8 @@ const commands = {
   async 'wf build'(args, f) {
     const file = f.file || args[0];
     if (!file) fail('需要 DSL 文件路径');
+    // 阶段进度写 stderr：agent 靠它判断「在跑」而不是「卡死」，不用 sleep 猜
+    const prog = createProgress('wf build', { enabled: f.quiet ? false : undefined });
     // 默认内联 canEdit 常量：lint 修过的东西 build 不该再拦一次（--no-inline-consts 关闭）
     const wf = loadWorkflow(file, { ...f, 'inline-consts': f['inline-consts'] !== false });
     // appId 可为空：为空时在 dry-run 之后、真实部署前自动新建应用（见下）。
@@ -2493,6 +2543,7 @@ const commands = {
 
     // dry-run 和真实部署走同一套校验（都要验证 modelId 真实性）
     if (!f['no-model-hook']) {
+      prog('检查 modelId（本实例真实值）');
       nodes = await ensureModelIdHook(nodes, {
         autoFill: !f['no-auto-model'],
         checkExistence: !f['no-model-check'],
@@ -2582,13 +2633,22 @@ const commands = {
     }
 
     const published = wf.raw.publish !== false;
-    await deployWorkflow({ appId, nodes, edges, chatConfig, versionName: wf.raw.versionName, publish: published });
+    prog('提交工作流', `${nodes.length} 节点 → ${appId}${published ? '（草稿+发布）' : '（仅草稿）'}`);
+    const deployed = await deployWorkflow({ appId, nodes, edges, chatConfig, versionName: wf.raw.versionName, publish: published });
+    prog('提交完成，回读校验通过',
+      `轮询 ${deployed.readback?.attempts ?? '?'} 次 / ${deployed.readback?.ms ?? '?'}ms`);
 
     // 画布校验：部署成功 ≠ 前端能渲染。默认必跑；结构指纹相同则 5 分钟内复用结果
     const fingerprint = await canvasFingerprint(appId, nodes, edges, chatConfig);
     const ui = f['no-ui-check']
       ? { ok: true, skipped: '--no-ui-check 显式跳过', verdict: 'skipped' }
-      : await checkCanvas(appId, { base: getBase(), fingerprint, noCache: f['no-ui-cache'] === false });
+      : await (async () => {
+          prog('画布渲染校验（起 headless Chrome，通常 2~10s）');
+          return checkCanvas(appId, {
+            base: getBase(), fingerprint, noCache: f['no-ui-cache'] === false,
+            progress: (m, extra) => prog(`  画布：${m}`, extra),
+          });
+        })();
     if (!ui.ok) {
       const offenders = ui.offenders || [];
       const hints = fixHintsFor(offenders);
@@ -2768,9 +2828,7 @@ const commands = {
       isPublish: true, autoSave: true, versionName: f.name || versionStamp()
     });
     // 发布后回读：服务端会静默剔节点/strip 字段，200 不代表存进去了
-    await new Promise(r => setTimeout(r, 1200));
-    let saved = null;
-    try { saved = await client.get(`/api/core/app/detail?appId=${appId}`); } catch {}
+    const saved = await waitForStoredWorkflow(appId, { expectNodes: (d.nodes || []).length });
     const nodeDelta = saved ? { submitted: (d.nodes || []).length, stored: (saved.nodes || []).length } : undefined;
     const appType = saved?.type || d.type;
     out(withNotice(
@@ -2850,7 +2908,14 @@ const commands = {
 
     const steps = [];
     const t0 = Date.now();
-    const push = (step, ok, detail = {}) => steps.push({ step, ok, ms: Date.now() - t0, ...detail });
+    const prog = createProgress('wf verify', { enabled: f.quiet ? false : undefined });
+    // 每步完成立刻打一行 stderr：verify 全链 10~60s，agent 看不到进度就只能 sleep 猜
+    const push = (step, ok, detail = {}) => {
+      const rec = { step, ok, ms: Date.now() - t0, ...detail };
+      steps.push(rec);
+      prog(`${ok ? '✓' : '✗'} ${step}`, detail.verdict || detail.skipped || detail.mode || '');
+      return rec;
+    };
 
     // 目标与清理必须先于 stop 定义：process.exit 会跳过 finally，失败路径必须自己清理
     const mode = f.appId ? 'app' : 'shadow';
@@ -2931,15 +2996,18 @@ const commands = {
         ...(refs.dynamic.length + refs.malformed.length ? { uncheckedRefs: refs.dynamic.length + refs.malformed.length } : {}) });
 
       // ④ 部署
-      await deployWorkflow({ appId, nodes, edges, chatConfig, versionName: f.versionName || 'cli-verify', publish: true });
-      push('deploy', true, { nodes: nodes.length, edges: edges.length });
+      prog('部署中', `${nodes.length} 节点（草稿+发布+回读）`);
+      let deployed = null;
+      deployed = await deployWorkflow({ appId, nodes, edges, chatConfig, versionName: f.versionName || 'cli-verify', publish: true });
 
       // ⑤ 提交 vs 落库
-      const stored = await client.get(`/api/core/app/detail?appId=${appId}`);
+      // 复用 deploy 的回读结果（原来这里又 GET 一次 /app/detail，白等一轮）
+      const stored = deployed?.saved || await client.get(`/api/core/app/detail?appId=${appId}`);
       const diff = diffWorkflow({
         submitted: { nodes, edges, chatConfig },
         stored: { nodes: stored.nodes || [], edges: stored.edges || [], chatConfig: stored.chatConfig || {} }
       });
+      push('deploy', true, { nodes: nodes.length, edges: edges.length });
       push('diff', diff.verdict !== 'data_loss', {
         verdict: diff.verdict,
         counts: { added: diff.added.length, removed: diff.removed.length, injected: diff.injected.length,
@@ -2964,6 +3032,7 @@ const commands = {
           skipped: '影子应用刚创建，OpenAPI 未就绪（409）；运行时校验请用 --appId <生产应用> 重跑本命令',
         });
       } else {
+        prog('运行时体检', `OpenAPI 跑一次 ${appId}`);
         const r = await runWorkflowOnce({ appId, key, variables, question: f.q, chatId: f.chatId });
         push('run', r.ok, {
           httpStatus: r.httpStatus, Status: r.Status, DataSetDate: r.DataSetDate,
@@ -2987,8 +3056,12 @@ const commands = {
       } else if (f['no-ui-check']) {
         push('ui', true, { skipped: '--no-ui-check 显式跳过' });
       } else {
+        prog('画布渲染校验', '起 headless Chrome，通常 2~10s');
         const fp = await canvasFingerprint(appId, nodes, edges, chatConfig);
-        const ui = await checkCanvas(appId, { base: getBase(), fingerprint: fp });
+        const ui = await checkCanvas(appId, {
+          base: getBase(), fingerprint: fp,
+          progress: (m, extra) => prog(`  画布：${m}`, extra),
+        });
         push('ui', ui.ok, { verdict: ui.verdict, nodesFound: ui.nodesFound, errors: ui.errors,
                             skipped: ui.skipped, cached: ui.cached || undefined });
         if (!ui.ok) {
@@ -3614,7 +3687,10 @@ const commands = {
       try { variables = JSON.parse(f.variables); } catch { fail('--variables 需要 JSON 字符串'); }
     }
 
+    const prog = createProgress('wf check-run', { enabled: f.quiet ? false : undefined });
+    prog('调用 OpenAPI', `appId=${appId}${f.q ? ` q="${String(f.q).slice(0, 20)}"` : ''}`);
     const r = await runWorkflowOnce({ appId, key, variables, question: f.q, chatId: f.chatId });
+    prog(`返回 HTTP ${r.httpStatus}`, r.ok ? '通过' : (r.error || '有未替换变量'));
     if (r.httpStatus !== 200) fail(`对话接口返回 ${r.httpStatus}: ${r.error || ''}`);
 
     const slim = {
