@@ -25,6 +25,7 @@ import { readImportManifest, loadDatasetRoutes, prepareImportJobs, executeTagged
 import { ensureProxyBypass, loopbackBypassed } from '../lib/net-env.mjs';
 import { modelCacheStatus, writeModelCache, readModelCache, clearModelCache, modelCachePath, modelCacheTtlMs } from '../lib/model-catalog.mjs';
 import { validateTagFilter, collectTagFilters, TAG_OPERATORS, FIELD_OPERATORS, TAG_TYPES, UI_TAG_TYPES } from '../lib/tag-filter.mjs';
+import { publishRequestBodies } from '../lib/app-publish.mjs';
 
 const out = o => console.log(JSON.stringify(o, null, 2));
 
@@ -788,13 +789,16 @@ async function deployWorkflow({ appId, nodes, edges, chatConfig, versionName, pu
     const d = await client.get(`/api/core/app/detail?appId=${appId}`);
     appVersion = d.version || 'v2';
   } catch { /* 读不到就用默认 */ }
-  await client.post(`/api/core/app/version/publish?appId=${appId}`, {
+  // ★ autoSave 与 isPublish 在服务端互斥（publish.ts: `if (autoSave) { 存草稿; return; }`），
+  //   一次调用同时传两个开关 = 只存草稿、发布被静默忽略。必须分两次：先草稿（画布可见），
+  //   再发布（OpenAPI 读的是 publishedVersionId）。见 lib/app-publish.mjs。
+  const bodies = publishRequestBodies({
     nodes, edges, chatConfig, version: appVersion,
-    // autoSave 必须为 true：publish 只写 version，画布读的是草稿 app.nodes。
-    // 之前写成 !publish（发布时 false），导致「build 成功但画布没变」。
-    isPublish: publish, autoSave: true,
-    versionName: versionName || versionStamp()
+    versionName: versionName || versionStamp(), publish,
   });
+  for (const body of bodies) {
+    await client.post(`/api/core/app/version/publish?appId=${appId}`, body);
+  }
 
   // ★ 发布态校验：同名 versionName 会被去重，publish 返回 200 但 version/latest 不变；
   //   运行时（OpenAPI chat）读的是发布版，不校验就会出现「build 全绿、跑起来还是旧参数」。
@@ -980,6 +984,26 @@ function printDatasetRefWarnings(refs) {
 }
 
 /** 运行时体检：真跑一次 OpenAPI，返回结构化轨迹（不做 out） */
+/**
+ * 引用来源摘要：{ 文件名: 命中条数 }。
+ * 为什么不是只给数量：召回对不对、有没有越权，取决于「命中了哪几篇」；
+ * quoteQA 元素字段见 FastGPT SearchDataResponseQuoteItemSchema（sourceName/collectionId/score）。
+ */
+function summarizeQuoteSources(quotes, limit = 30) {
+  if (!Array.isArray(quotes) || !quotes.length) return undefined;
+  const count = new Map();
+  for (const q of quotes) {
+    const name = q?.sourceName || q?.collectionId;
+    if (!name) continue;
+    count.set(name, (count.get(name) || 0) + 1);
+  }
+  if (!count.size) return undefined;
+  return [...count.entries()]
+    .sort((a, b) => b[1] - a[1])
+    .slice(0, limit)
+    .map(([name, hits]) => ({ name, hits }));
+}
+
 async function runWorkflowOnce({ appId, key, variables, question = 'hello', chatId }) {
   // 影子应用刚 create 完，服务端可能还没就绪，第一次请求会 "fetch failed"（网络层，不是 HTTP 错）。
   // 以前直接把它当失败抛出，导致 wf verify 在「没传 --appId」时永远跑不过 run 步。
@@ -4777,6 +4801,8 @@ const commands = {
             totalPoints: j.totalPoints,
             error: j.error || j.nodeResponse?.error,
             quotes: Array.isArray(ql) ? ql.length : undefined,
+            // 引用来源文件名：只看数量判断不了「召回对不对 / 有没有越权」，必须给出命中了哪几篇
+            sources: summarizeQuoteSources(ql),
             // 搜索节点关键输出：实际拼接进 prompt 的引用条数
             quoteTextLen: j.nodeResponse?.quoteQA != null ? String(j.nodeResponse.quoteQA).length : undefined
           });
@@ -4788,7 +4814,8 @@ const commands = {
               moduleName: n.moduleName,
               runningTime: n.runningTime,
               error: n.error,
-              quotes: Array.isArray(n.quoteList) ? n.quoteList.length : undefined
+              quotes: Array.isArray(n.quoteList) ? n.quoteList.length : undefined,
+              sources: summarizeQuoteSources(n.quoteList)
             });
           }
         }
