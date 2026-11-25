@@ -1797,7 +1797,29 @@ const commands = {
         note: "★ ELSE 是内建兜底分支，不用声明，直接 edge(src,dst,'ELSE')；条件 value 必须是字符串（布尔写 \"true\"）",
       },
       classify: { ctor: "classify(id, { modelId, prompt?, question?, branches, name?, x?, y? })", fields: { branches: "分支数组" }, example: { type: "classify", id: "n_cls", modelId: "<id>", branches: [] }, note: "LLM 意图识别分流，与 ifElse（确定性条件）区分" },
-      datasetSearch: { ctor: "datasetSearch(id, { datasets, question, similarity?, limit?, name?, x?, y? })", fields: { datasets: "知识库 id 数组" }, example: { type: "datasetSearch", id: "n_ds", datasets: ["<dsId>"], question: ["n_start", "userChatInput"] } },
+      datasetSearch: {
+        ctor: "datasetSearch(id, { datasets, question, similarity?, limit?, searchMode?, embeddingWeight?, usingReRank?, rerankModelId?, rerankWeight?, extensionQuery?, extensionModelId?, extensionBg?, authTmbId?, tagFilter?, tagFilterVersion?, questionKey?, name?, x?, y? })",
+        fields: {
+          datasets: "知识库数组，元素 {datasetId, name}；简写字符串 'id:名字' 也行",
+          question: "用户问题引用，如 ['n_start','userChatInput']",
+          searchMode: "embedding | fullTextRecall | mixedRecall（默认 embedding）",
+          usingReRank: "是否 Rerank（还需 rerankModelId 指向模型 ObjectId）",
+          extensionQuery: "是否用 LLM 扩展检索词（还需 extensionModelId）",
+          authTmbId: "true = 按触发成员的权限过滤知识库（4.17+，boolean）",
+          tagFilter: "标签过滤。结构化写法 {logic:'AND'|'OR', open:true, conditions:[{tag,tagType,op,value}]}；也接受老写法 {tags:{标签名:[值]}}（自动置 version=classic）。也接受 JSON 字符串",
+          tagFilterVersion: "structured | classic，一般不用给（按 tagFilter 形状推断）",
+          questionKey: "默认 datasetSearchInput（4.18 只认这个；写 userChatInput 提交时会被 strip，检索问题变空）"
+        },
+        outputsContract: {
+          quoteQA: "datasetQuote，接到 chat 节点 quoteQA 或 answer 里用 $n_ds.quoteQA$ 引用"
+        },
+        warning: "标签过滤是商业版能力：实例 feConfigs.isPlus=false 时服务端静默忽略，不报错",
+        example: {
+          type: "datasetSearch", id: "n_ds", datasets: ["<dsId>:知识库名"],
+          question: ["n_start", "userChatInput"],
+          tagFilter: { logic: "AND", open: true, conditions: [{ tag: "用户组", tagType: "string", op: "in", value: ["张三"] }] }
+        }
+      },
       textConcat: { ctor: "textConcat(id, { texts, name?, x?, y? })", fields: { texts: "数组，元素为 string 或引用" }, example: { type: "textConcat", id: "n_tc", texts: ["前缀", ["n_ai", "answerText"]] } },
       code: {
         ctor: "code(id, { code, language?, name?, inputs?, outputs?, x?, y? })",
