@@ -88,6 +88,36 @@ const PRINCIPLE = {
   anti_pattern: '在一个 code 节点里写 44KB 的意图解析引擎（detectChartType / 字段别名表 / 中文问法正则）—— 那是死工作流'
 };
 
+// ---------- 意图路由：agent 按「我要做什么」找入口，不背命令表 ----------
+// 为什么必须有：实测某 agent 一个 session 里 172 次 bash 调用、46% 在读 CLI 源码、
+// 0 次执行 fastgpt 命令 —— 因为 help 只列「命令」，没回答「要读线上工作流该用哪个」。
+// 这张表放在 help / start 的首屏，就是给 agent 的第一入口。
+const INTENT_ROUTES = [
+  { intent: '读线上已有的工作流结构（nodes/edges/chatConfig）', cmd: 'fastgpt app detail <appId>', note: '直接返回 DSL，不用 curl、不用读源码', keys: ['读', '导出', '线上', '结构', 'dsl', 'workflow', '现有'] },
+  { intent: '部署/更新工作流并一次验完', cmd: 'fastgpt wf verify <file>', note: 'lint→校验→部署→diff→运行时→画布，影子应用跑完即删', keys: ['部署', '发布', '验证', 'build', 'verify', '上线'] },
+  { intent: '真跑一次对话/工作流看输出', cmd: 'fastgpt wf check-run <appId> -q "问题"', note: '抓未替换变量与空回答；--variables 传参', keys: ['运行', '测试', 'check', 'flowtest', '调用', '跑'] },
+  { intent: '查某节点支持哪些字段、怎么写字', cmd: 'fastgpt schema <节点类型>', note: '如 schema datasetSearch；含 ctor/fields/枚举/示例', keys: ['节点', '字段', '标签过滤', 'datasetsearch', 'schema', '怎么写'] },
+  { intent: '拉线上前端节点模板与枚举快照', cmd: 'fastgpt dsl pull', note: '存版本化快照并 diff，平台升级后先跑这个', keys: ['快照', '模板', 'pull', '枚举'] },
+  { intent: '知识库打标签 / 按标签筛文档', cmd: 'fastgpt ds tag list|set|batch <datasetId>', note: '标签即权限的落点；搜索节点用 tagFilter 过滤', keys: ['标签', 'tag', '权限', '筛选'] },
+  { intent: '拿 modelId（24 位 ObjectId）', cmd: 'fastgpt model id', note: '从团队已配模型的应用里提取，账号级缓存', keys: ['模型', 'modelid', 'model', '模型id'] },
+  { intent: '多实例 / 多客户切换', cmd: 'fastgpt account use <name>｜--account <name>', note: '凭据按账号隔离，项目可绑定 .fastgpt/account', keys: ['账号', '实例', '切换', 'account', '多客户'] },
+  { intent: '检查环境是否就绪、缺什么', cmd: 'fastgpt doctor', note: '地址/登录/模型/知识库逐项检查并给 next', keys: ['自检', '环境', 'doctor', '就绪'] },
+  { intent: '不知道敲什么', cmd: 'fastgpt start', note: '按当前目录与登录状态给出下一条命令', keys: ['开始', '下一步', 'start'] }
+];
+
+// 给 agent 的行为红线：源码不是契约，错误信封才是
+const RULE_NO_SOURCE = {
+  rule: '不要读 CLI 源码（bin/、lib/）来推断行为',
+  why: '源码是内部实现，和线上服务端行为不等价（服务端会 migration / strip 字段）；help、schema、错误信封才是契约',
+  instead: 'fastgpt help｜fastgpt schema <节点>｜fastgpt start；报错里带 hint 与 next_command，照做'
+};
+
+const withIntents = o => ({
+  ...o,
+  intents: INTENT_ROUTES.map(({ intent, cmd }) => ({ intent, cmd })),
+  rule: RULE_NO_SOURCE,
+});
+
 // ---------- 命令文档：让 --help 能逐层下钻 ----------
 // agent 的第一反应就是 `xxx --help`；以前 `fastgpt wf --help` 直接报「未知命令: wf」。
 const COMMAND_DOC = {
@@ -299,7 +329,7 @@ const COMMAND_DOC = {
     ]
   },
   'chat run': {
-    usage: 'fastgpt chat run <appId> -q "问题" [--file <公网URL,...>] [--detail] [--key <apikey>]',
+    usage: 'fastgpt chat run <appId> -q "问题" [--file <公网URL,...>] [--variables <json>] [--detail] [--key <apikey>]',
     about: '跑一次对话（SSE 流式）。带 --file 时 content 变数组，图片走 image_url、其它走 file_url。',
     flags: {
       '--file': '公网可访问的文件链接，多个用逗号分隔。本地路径会被拒绝（OpenAPI 不支持上传）',
@@ -3143,12 +3173,13 @@ const commands = {
    */
   async 'start'(args, f) {
     const P = PRINCIPLE;  // 每次开工都先看到原则
+    const startOut = o => out(withIntents(o));   // 每个出口都带上意图路由
     const st = readState();
     const ctx = { base: getBase() || null, loggedIn: false, workflowFile: null, apikey: false, shadowApps: st.shadowApps || [] };
 
     // 1) 地址
     if (!ctx.base) {
-      out({ principle: P, ok: true, next_command: 'fastgpt init --preset cn',
+      startOut({ principle: P, ok: true, next_command: 'fastgpt init --preset cn',
             why: '还没配置 FastGPT 地址。国内 SaaS 用 --preset cn，自建/私有化用 --base <url>',
             context: ctx });
       return;
@@ -3157,7 +3188,7 @@ const commands = {
     // 2) 登录
     try { await client.get('/api/support/user/account/tokenLogin'); ctx.loggedIn = true; } catch {}
     if (!ctx.loggedIn) {
-      out({ principle: P, ok: true, next_command: 'fastgpt auth login',
+      startOut({ principle: P, ok: true, next_command: 'fastgpt auth login',
             why: `已配置 ${ctx.base}，但当前没有有效登录态`,
             context: ctx });
       return;
@@ -3173,7 +3204,7 @@ const commands = {
     }
     ctx.apikey = !!readApiKey().key;
     if (!ctx.workflowFile) {
-      out({ principle: P, ok: true, next_command: 'fastgpt app list',
+      startOut({ principle: P, ok: true, next_command: 'fastgpt app list',
             why: '当前目录没有工作流 JSON。若是要改线上已有的，用 wf get <appId> 导出后再处理',
             context: ctx });
       return;
@@ -3185,13 +3216,13 @@ const commands = {
                  codes: [...new Set(r.issues.map(i => i.code))] };
 
     if (r.autoFixable > 0 || r.fixes.length > 0) {
-      out({ principle: P, ok: true, next_command: `fastgpt wf lint ${ctx.workflowFile} --fix fixed.json --inline-consts`,
+      startOut({ principle: P, ok: true, next_command: `fastgpt wf lint ${ctx.workflowFile} --fix fixed.json --inline-consts`,
             why: `${ctx.workflowFile} 有 ${r.fixes.length + r.autoFixable} 项可以自动修（连线形态/变量写法/常量内联…），先修再验`,
             context: ctx });
       return;
     }
     if (!r.ok) {
-      out({ principle: P, ok: true, next_command: `fastgpt wf lint ${ctx.workflowFile}`,
+      startOut({ principle: P, ok: true, next_command: `fastgpt wf lint ${ctx.workflowFile}`,
             why: `有 ${r.manualFixRequired} 项必须改内容（${ctx.lint.codes.join(', ')}），命令会给出逐条位置`,
             context: ctx });
       return;
@@ -3199,13 +3230,13 @@ const commands = {
 
     // 5) 能跑一条龙了吗
     if (!ctx.apikey) {
-      out({ principle: P, ok: true, next_command: 'fastgpt apikey create --name cli',
+      startOut({ principle: P, ok: true, next_command: 'fastgpt apikey create --name cli',
             why: '结构已就绪。运行时验证需要 OpenAPI key（会写到 ./.fastgpt/apikey）',
             context: ctx });
       return;
     }
     const vars = f.variables ? ` --variables '${f.variables}'` : '';
-    out({ principle: P, ok: true,
+    startOut({ principle: P, ok: true,
           next_command: `fastgpt wf verify ${ctx.workflowFile}${vars}`,
           why: '结构通过、密钥就绪。verify 会建影子应用跑完整链路（含部署/diff/运行时），跑完自动删除',
           context: { ...ctx, tip: '想连同前端画面一起验：追加 --ui-cmd \'node scripts/check-ui.mjs {appId}\'' },
@@ -4517,6 +4548,15 @@ const commands = {
 
   // ===== 运行调试 =====
   async 'chat run'(args, f) {
+    // --variables 支持 JSON 字符串或 @file
+    function parseVarsArg(v) {
+      const raw = String(v).startsWith('@') ? fs.readFileSync(String(v).slice(1), 'utf8') : String(v);
+      try { return JSON.parse(raw); } catch (e) {
+        fail(`--variables 不是合法 JSON：${e.message}`, {
+          hint: '示例：fastgpt chat run <appId> -q "..." --variables \'{"userGroups":"张三"}\''
+        });
+      }
+    }
     const appId = f.appId || args[0];
     const q = f.q || f.question;
     if (!appId || !q) fail('需要 --appId 和 -q "问题"');
@@ -4550,6 +4590,8 @@ const commands = {
       headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key}` },
       body: JSON.stringify({
         appId, chatId: f.chatId || `cli-${Date.now()}`, stream: true, detail: !!f.detail,
+        // 全局变量入参：OpenAPI 支持但此前没暴露，导致权限类工作流（userGroups 等）无法测试
+        ...(f.variables ? { variables: parseVarsArg(f.variables) } : {}),
         messages: [{ role: 'user', content }]
       })
     });
@@ -4607,8 +4649,20 @@ const commands = {
    * help 支持三级：无参 → 全局；group → 该组命令；完整命令 → flags/示例/输出判据。
    * agent 的第一反应是 `xxx --help`，所以这一层必须能用。
    */
-  async help(args = []) {
-    const target = (args || []).filter(a => a !== 'help').join(' ');
+  async help(args = [], f = {}) {
+    // --brief 由分发层的 flags 传进来（parseArgs 会把它从 pos 里摘走）
+    const brief = f.brief === true || (args || []).includes('--brief');
+    const target = (args || []).filter(a => a !== 'help' && !a.startsWith('--')).join(' ');
+
+    // --brief：只给意图路由（agent 高频调用 help 时省 token）
+    if (brief && !target) {
+      out({
+        intents: INTENT_ROUTES.map(({ intent, cmd }) => ({ intent, cmd })),
+        rule: RULE_NO_SOURCE,
+        detail: 'fastgpt help <group|命令|关键词>；说明：fastgpt help wf build',
+      });
+      return;
+    }
 
     // 完整命令（wf build）或组内命令（wf）
     const docKey = Object.keys(COMMAND_DOC).find(k => k === target);
@@ -4617,6 +4671,21 @@ const commands = {
       out({ usage: d.usage, about: d.about, flags: d.flags, output: d.output, examples: d.examples });
       return;
     }
+    // 意图关键词匹配：agent 常写 `fastgpt help 标签过滤` / `help 读线上工作流`
+    if (target) {
+      const kw = target.toLowerCase();
+      const hits = INTENT_ROUTES.filter(r =>
+        r.intent.toLowerCase().includes(kw) || r.keys.some(k => k.toLowerCase().includes(kw) || kw.includes(k.toLowerCase())));
+      if (hits.length) {
+        out({
+          matched: target,
+          routes: hits.map(({ intent, cmd, note, keys }) => ({ intent, cmd, note, keywords: keys })),
+          next: hits.length === 1 ? `直接跑：${hits[0].cmd}` : '挑一条执行；不确定就先 fastgpt start',
+        });
+        return;
+      }
+    }
+
     // group：列出该组所有命令的 usage + about
     const group = target.split(' ')[0];
     const inGroup = Object.entries(COMMAND_DOC).filter(([k]) => k === group || k.startsWith(group + ' '));
@@ -4630,6 +4699,10 @@ const commands = {
     }
 
     out({
+      // ★ 意图路由放在最前：实测 agent 不会读完 help，但一定会读最前面几个字段。
+      //   以前 help 第一个字段是原则，等于把最该被看到的东西埋了。
+      intents: INTENT_ROUTES.map(({ intent, cmd, note }) => ({ intent, cmd, note })),
+      rule: RULE_NO_SOURCE,
       principle: PRINCIPLE,
       usage: 'fastgpt <group> <cmd> [args] [flags]',
       groups: {
@@ -4756,7 +4829,7 @@ const candidates = [
 ];
 // --help / help 先拦：`fastgpt wf --help` 以前会被当成未知命令
 if (pos[0] === 'help' || flags.help === true) {
-  await commands.help(pos[0] === 'help' ? pos.slice(1) : pos);
+  await commands.help(pos[0] === 'help' ? pos.slice(1) : pos, flags);
   process.exit(0);
 }
 
@@ -4774,7 +4847,10 @@ if (!fn) {
 // 已消费的参数层级
 const consumed = key.split(' ').length;
 // 离线命令：不触网，不需要鉴权
-const authGroup = pos[0] === 'auth' || pos[0] === 'account' || pos[0] === 'help' || pos[0] === 'init' || pos[0] === 'doctor' || pos[0] === 'info' || !pos[0];
+// start 必须离线可用：它的全部价值就是「还没配置/没登录时告诉你下一步」，
+// 之前被分发层的 not_configured 提前拦掉，等于第一个入口直接报错。
+const authGroup = pos[0] === 'auth' || pos[0] === 'account' || pos[0] === 'help' || pos[0] === 'start'
+  || pos[0] === 'init' || pos[0] === 'doctor' || pos[0] === 'info' || !pos[0];
 // 只有 lint 是离线的（纯语法检查）。dry-run 必须登录，因为它要验证真实 ID。
 const offlineCmds = new Set(['wf lint', 'wf validate']);
 const isOffline = offlineCmds.has(key);
