@@ -26,6 +26,7 @@ import { ensureProxyBypass, loopbackBypassed } from '../lib/net-env.mjs';
 import { modelCacheStatus, writeModelCache, readModelCache, clearModelCache, modelCachePath, modelCacheTtlMs } from '../lib/model-catalog.mjs';
 import { validateTagFilter, collectTagFilters, TAG_OPERATORS, FIELD_OPERATORS, TAG_TYPES, UI_TAG_TYPES } from '../lib/tag-filter.mjs';
 import { publishRequestBodies } from '../lib/app-publish.mjs';
+import { summarizeWorkflowChange } from '../lib/version-name.mjs';
 import { createProgress } from '../lib/progress.mjs';
 import { extractFailures, pickLogsToTrace } from '../lib/chat-log.mjs';
 
@@ -172,9 +173,10 @@ const COMMAND_DOC = {
     examples: ['fastgpt context --brief', 'fastgpt context --node datasetSearch'],
   },
   'wf update': {
-    usage: 'fastgpt wf update <appId> <file> [--refresh-model] [--no-model-check]',
-    about: '更新已有应用：写草稿 + 发布新版本（versionName 默认时间戳）。绝不动应用本身、绝不新建 —— 新建用 wf build。',
+    usage: 'fastgpt wf update <appId> <file> [--name <版本名>] [--refresh-model] [--no-model-check]',
+    about: '更新已有应用：写草稿 + 发布新版本。版本名自动写成「改了什么」的中文摘要（如「加 2 参数 · 改 3 处 11-26 15:40」）。绝不新建 —— 新建用 wf build。',
     flags: {
+      '--name <版本名>': '手动指定版本名（默认自动对比线上生成中文摘要）',
       '--refresh-model': '忽略 modelId 缓存，实时重扫',
       '--no-model-check': '跳过 modelId 存在性校验',
       '--quiet': '关闭 stderr 阶段进度',
@@ -2710,7 +2712,7 @@ const commands = {
 
     const published = wf.raw.publish !== false;
     prog('提交工作流', `${nodes.length} 节点 → ${appId}${published ? '（草稿+发布）' : '（仅草稿）'}`);
-    const deployed = await deployWorkflow({ appId, nodes, edges, chatConfig, versionName: wf.raw.versionName, publish: published });
+    const deployed = await deployWorkflow({ appId, nodes, edges, chatConfig, versionName: wf.raw.versionName || f.versionName, publish: published });
     prog('提交完成，回读校验通过',
       `轮询 ${deployed.readback?.attempts ?? '?'} 次 / ${deployed.readback?.ms ?? '?'}ms`);
 
@@ -2865,7 +2867,26 @@ const commands = {
     const appId = first;
     const file = f.file || args[1];
     if (!file) fail(`用法: wf update ${appId} <file>（要更新的 DSL 文件）`);
-    return commands['wf build']([file], { ...f, appId, update: true });
+
+    // 版本名要说明「改了什么」，不能只有时间戳 —— 版本历史里翻不出来。
+    // 对比线上现状与即将提交的内容，生成中文摘要；--name 可覆盖。
+    let versionName = f.name || f.versionName;
+    if (!versionName) {
+      try {
+        const cur = await client.get(`/api/core/app/detail?appId=${appId}`);
+        const next = loadWorkflow(file, { ...f, 'inline-consts': f['inline-consts'] !== false });
+        const { summary, details } = summarizeWorkflowChange(
+          { nodes: cur.nodes || [], edges: cur.edges || [] },
+          { nodes: next.nodes || [], edges: next.edges || [] },
+        );
+        const d = new Date();
+        const p2 = n => String(n).padStart(2, '0');
+        versionName = `${summary} ${p2(d.getMonth() + 1)}-${p2(d.getDate())} ${p2(d.getHours())}:${p2(d.getMinutes())}`;
+        if (details.length) process.stderr.write(`· 本次改动：${details.slice(0, 8).join(' / ')}${details.length > 8 ? ' …' : ''}\n`);
+      } catch { /* 拿不到现状就用默认时间戳命名 */ }
+    }
+
+    return commands['wf build']([file], { ...f, appId, update: true, versionName });
   },
 
   /**
