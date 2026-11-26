@@ -3128,7 +3128,7 @@ const commands = {
           progress: (m, extra) => prog(`  画布：${m}`, extra),
         });
         push('ui', ui.ok, { verdict: ui.verdict, nodesFound: ui.nodesFound, errors: ui.errors,
-                            skipped: ui.skipped, cached: ui.cached || undefined });
+                            skipped: ui.skipped, hint: ui.hint, cached: ui.cached || undefined });
         if (!ui.ok) {
           await stop('ui', '画布渲染不出来（部署成功但前端报错/空白）', {
             nodesFound: ui.nodesFound, errors: ui.errors, sample: ui.sample,
