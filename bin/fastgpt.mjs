@@ -98,6 +98,7 @@ const PRINCIPLE = {
 // 这张表放在 help / start 的首屏，就是给 agent 的第一入口。
 const INTENT_ROUTES = [
   { intent: '读线上已有的工作流结构（nodes/edges/chatConfig）', cmd: 'fastgpt app detail <appId>', note: '直接返回 DSL，不用 curl、不用读源码', keys: ['读', '导出', '线上', '结构', 'dsl', 'workflow', '现有'] },
+  { intent: '更新已有应用（改内容/发新版本，不新建）', cmd: 'fastgpt wf update <appId> <file>', note: '写草稿 + 发布版本，应用本身不动', keys: ['更新', 'update', '改', '新版本', '升级'] },
   { intent: '部署/更新工作流并一次验完', cmd: 'fastgpt wf verify <file>', note: 'lint→校验→部署→diff→运行时→画布，影子应用跑完即删', keys: ['部署', '发布', '验证', 'build', 'verify', '上线'] },
   { intent: '只校验、不落库（先确认 ID 是不是真的）', cmd: 'fastgpt wf check <file>', note: '结构+渲染契约+本实例真实 modelId/datasetId；不建应用、不写不发布', keys: ['校验', 'dry-run', 'dryrun', '检查', 'check', '不落库'] },
   { intent: '真跑一次对话/工作流看输出', cmd: 'fastgpt wf check-run <appId> -q "问题"', note: '抓未替换变量与空回答；--variables 传参', keys: ['运行', '测试', 'check', 'flowtest', '调用', '跑'] },
@@ -169,6 +170,17 @@ const COMMAND_DOC = {
     },
     output: 'env{base,account,systemVersion} / online{count,types?,scannedAt?} / missingConstructors[] / next',
     examples: ['fastgpt context --brief', 'fastgpt context --node datasetSearch'],
+  },
+  'wf update': {
+    usage: 'fastgpt wf update <appId> <file> [--refresh-model] [--no-model-check]',
+    about: '更新已有应用：写草稿 + 发布新版本（versionName 默认时间戳）。绝不动应用本身、绝不新建 —— 新建用 wf build。',
+    flags: {
+      '--refresh-model': '忽略 modelId 缓存，实时重扫',
+      '--no-model-check': '跳过 modelId 存在性校验',
+      '--quiet': '关闭 stderr 阶段进度',
+    },
+    output: 'ok / updated:true / appId / nodes / edges / publish / verified / ui',
+    examples: ['fastgpt wf update 6b07aee4… wf.json'],
   },
   'wf check': {
     usage: 'fastgpt wf check <file> [--appId <id>] [--refresh-model]',
@@ -2690,6 +2702,9 @@ const commands = {
       return;
     }
 
+    // update 模式（wf update 转调过来）不允许走到「自动新建」分支
+    if (f.update && !appId) fail('wf update 需要已有 appId；新建应用请用 fastgpt wf build <file>');
+
     // 无 appId：真实部署前自动新建应用。
     // 类型推断：DSL 里只有 pluginInput 节点 → plugin；否则 advanced。
     // 名称：DSL 的 name / --name / 文件名。
@@ -2782,7 +2797,7 @@ const commands = {
       });
     }
 
-    const payload = { ok: true, appId, ...(autoCreated ? { autoCreated: true, autoCreatedHint: `已自动新建应用 ${appId}，建议写回 DSL 的 "appId" 字段避免下次重复建` } : {}), nodes: nodes.length, edges: edges.length, publish: published,
+    const payload = { ok: true, appId, ...(f.update ? { updated: true } : {}), ...(autoCreated ? { autoCreated: true, autoCreatedHint: `已自动新建应用 ${appId}，建议写回 DSL 的 "appId" 字段避免下次重复建` } : {}), nodes: nodes.length, edges: edges.length, publish: published,
                       verified,
                       // autoFixed：normalize 在提交前自动修掉的问题（valueType 对齐、parentNodeId、
                       // childrenNodeIdList、loopEndInput、x/y → position）。不输出的话，
@@ -2865,6 +2880,27 @@ const commands = {
         ? `${missing.length} 种节点没有构造器，只能 node.raw({ node: {...} }) 手拼`
         : `构造器覆盖了线上全部可用节点（${localTypes.size} 种）`,
     });
+  },
+
+  /**
+   * 更新已有应用（= wf build 但强制带 appId，绝不新建）。
+   *
+   * 为什么单独给个动词：`wf build <file>` 在文件里没 appId 时会新建应用 ——
+   * agent 理解成「更新」，实际每次都在建新的（某团队因此堆了 4 个同名应用）。
+   * 版本语义在 FastGPT 里分三层：应用(appId) / 草稿(app.nodes) / 版本(version)。
+   * 这个命令只动后两层，应用本身必须已存在。
+   */
+  async 'wf update'(args, f) {
+    const first = f.appId || args[0];
+    if (!first || !/^[0-9a-f]{24}$/i.test(first)) {
+      fail('用法: wf update <appId> <file>（更新已有应用；新建请用 wf build <file>）', {
+        details: { 收到: args, hint: 'appId 是 24 位 ObjectId；不知道是哪个就 fastgpt app list' },
+      });
+    }
+    const appId = first;
+    const file = f.file || args[1];
+    if (!file) fail(`用法: wf update ${appId} <file>（要更新的 DSL 文件）`);
+    return commands['wf build']([file], { ...f, appId, update: true });
   },
 
   /**
@@ -5367,6 +5403,7 @@ const commands = {
           'build <dsl.json|原生导出.json> [--dry-run]   需要登录；构建前自动规范化（含 canEdit 常量内联）',
           'lint <file> [--fix out.json] [--inline-consts]  离线：语法 + 渲染契约检查',
           'validate <json>                同 lint（别名）',
+          'update <appId> <file>          更新已有应用（写草稿+发布新版本，绝不新建）',
           'check <file>                   只校验不落库（= build --dry-run）：结构+契约+ID 真实性',
           'verify <file> [--appId] [--ui-cmd]  一条龙：lint→校验→部署→diff→运行时→(UI)，默认影子应用跑完即删',
           'diff <appId> <file>            提交 vs 落库分类对比：服务端 migration 改了/丢了什么',

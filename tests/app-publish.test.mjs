@@ -64,3 +64,16 @@ test('wf build 无 appId 时先查同名复用，--new 才强制新建（静态�
   assert.match(bin, /发现同名.*复用而不是新建/, '要真的按名字查并复用');
   assert.match(bin, /本次构建失败想清理/, '失败时要告诉人怎么删掉这次新建的应用');
 });
+
+test('wf update：必须带 appId，绝不新建（静态断言）', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const bin = fs.readFileSync(path.join(root, 'bin', 'fastgpt.mjs'), 'utf8');
+  assert.match(bin, /async 'wf update'/, '要有 wf update 命令');
+  assert.match(bin, /f\.update && !appId/, 'update 模式不允许走到自动新建分支');
+  assert.match(bin, /updated: true/, '输出要能区分「更新」与「新建」');
+  // 未注册到 help 就等于没有：agent 靠 help 找入口
+  assert.match(bin, /'wf update': \{/, '要有 COMMAND_DOC 条目');
+});
