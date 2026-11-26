@@ -2007,7 +2007,7 @@ const commands = {
           usingReRank: "是否 Rerank（还需 rerankModelId 指向模型 ObjectId）",
           extensionQuery: "是否用 LLM 扩展检索词（还需 extensionModelId）",
           authTmbId: "true = 按触发成员的权限过滤知识库（4.17+，boolean）",
-          tagFilter: "标签过滤。结构化写法 {logic:'AND'|'OR', open:true, conditions:[{field?:'tag',tag,tagType,op,valueMode?,value}]}；也接受老写法 {tags:{标签名:[值]}}（自动置 version=legacy）。也接受 JSON 字符串",
+          tagFilter: "标签过滤。三种写法：① 结构化对象 {logic,open,conditions[]}；② 老写法 {tags:{标签名:[值]}}（自动置 version=legacy）；③ JSON 字符串。若要整块由上游输出提供（AI 生成 filter），不要用这个参数，直接改节点：selectedType='reference'、value=['<节点id>','<输出key>']",
           tagFilterVersion: "structured | legacy，一般不用给（按 tagFilter 形状推断）",
           questionKey: "默认 datasetSearchInput（4.18 只认这个；写 userChatInput 提交时会被 strip，检索问题变空）"
         },

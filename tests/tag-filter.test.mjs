@@ -235,3 +235,43 @@ test('静态断言：bin 不再自己重复实现 tagFilter 校验', async () =>
   // 以前 bin 的 lintWorkflow 里有一份，导致 lint 报而 check/build 不报
   assert.ok(!bin.includes('validateTagFilter(t.raw, { nodeIds'), 'bin 里不该再有一份独立实现');
 });
+
+test('collectionFilterMatch 支持整块引用（selectedType=reference）', async () => {
+  const { validateTagFilter, isFilterReference } = await import('../lib/tag-filter.mjs');
+  assert.equal(isFilterReference(['n_cf', 'filterJson']), true);
+  assert.equal(isFilterReference({ logic: 'AND', conditions: [] }), false);
+
+  const nodeIds = new Set(['n_cf']);
+  const outputMap = new Map([['n_cf', new Set(['filterJson'])]]);
+  const ok = validateTagFilter(['n_cf', 'filterJson'], { nodeIds, outputMap });
+  assert.equal(ok.ok, true, JSON.stringify(ok.issues));
+  assert.equal(ok.version, 'reference', '引用形态不该被当成 structured filter 解析');
+});
+
+test('引用形态：目标节点/输出不存在要报（别把它当 filter 结构错）', async () => {
+  const { validateTagFilter } = await import('../lib/tag-filter.mjs');
+  const nodeIds = new Set(['n_cf']);
+  const outputMap = new Map([['n_cf', new Set(['filterJson'])]]);
+
+  const badOut = validateTagFilter(['n_cf', 'nope'], { nodeIds, outputMap });
+  assert.deepEqual(badOut.issues.map(i => i.code), ['tag_filter_reference_output_unknown']);
+
+  const badNode = validateTagFilter(['ghost', 'x'], { nodeIds, outputMap });
+  assert.deepEqual(badNode.issues.map(i => i.code), ['tag_filter_reference_source_unknown']);
+});
+
+test('引用形态不报 version_mismatch（解析后仍是 structured）', async () => {
+  const { validateWorkflow } = await import('../lib/validate.mjs');
+  const nodes = [
+    { nodeId: 'n_start', flowNodeType: 'workflowStart', inputs: [{ key: 'userChatInput', value: '' }] },
+    { nodeId: 'n_cf', flowNodeType: 'code', inputs: [{ key: 'code', value: 'async function main(){return {filterJson:"{}"}}' }],
+      outputs: [{ id: 'filterJson', key: 'filterJson', type: 'static', valueType: 'string' }] },
+    { nodeId: 'n_ds', flowNodeType: 'datasetSearchNode', inputs: [
+      { key: 'datasets', value: [{ datasetId: 'ds1', name: 'x' }] },
+      { key: 'collectionFilterVersion', value: 'structured' },
+      { key: 'collectionFilterMatch', selectedType: 'reference', value: ['n_cf', 'filterJson'] },
+    ] },
+  ];
+  const v = validateWorkflow({ nodes, edges: [], chatConfig: { variables: [] } });
+  assert.ok(!v.issues.some(i => i.code.startsWith('tag_filter_')), JSON.stringify(v.issues.map(i => i.code)));
+});
