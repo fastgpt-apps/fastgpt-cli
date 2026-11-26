@@ -2785,7 +2785,14 @@ const commands = {
 
     const localTypes = new Set(catalog.map(n => n.flowNodeType));
     const onlineTypes = online?.types || [];
-    const missing = onlineTypes.filter(t => !localTypes.has(t));
+    // 线上有、本地没构造器、也不该有构造器的类型：单独列，不算「缺」
+    const DEPRECATED_TYPES = {
+      loop: '已废弃：循环体用 loopStart + loopEnd（本 CLI 已有构造器）',
+      cfr: '已废弃（源码标 SoonOffline）：查询扩展改用 chat 节点的扩展配置',
+      app: '内部别名，实际用 appModule（子应用调用）',
+    };
+    const missing = onlineTypes.filter(t => !localTypes.has(t) && !DEPRECATED_TYPES[t]);
+    const deprecatedTypes = onlineTypes.filter(t => DEPRECATED_TYPES[t]).map(t => ({ type: t, note: DEPRECATED_TYPES[t] }));
 
     if (only) {
       // 单节点详情：构造器签名 + 参数 + 字段用法（复用 schema 的数据源）
@@ -2816,9 +2823,10 @@ const commands = {
         ? { count: onlineTypes.length, scannedAt: online.scannedAt, ...(f.brief ? {} : { types: onlineTypes }) }
         : { count: 0, hint: env.base ? '跑 fastgpt wf nodes 抓一次（写缓存，之后秒回）' : '先 fastgpt init' },
       missingConstructors: missing,
+      ...(deprecatedTypes.length ? { deprecatedTypes } : {}),
       next: missing.length
         ? `${missing.length} 种节点没有构造器，只能 node.raw({ node: {...} }) 手拼`
-        : '构造器覆盖了线上全部节点',
+        : `构造器覆盖了线上全部可用节点（${localTypes.size} 种）`,
     });
   },
 

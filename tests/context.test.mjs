@@ -51,8 +51,10 @@ test('有缓存时给出线上枚举与「缺构造器」清单', () => {
     const { json } = run(['context', '--brief'], { FASTGPT_HOME: home });
     assert.equal(json.online.count, 5);
     assert.deepEqual(json.env, { base: 'https://cloud.fastgpt.cn', account: 'cloud', systemVersion: '4.18.0.3' });
-    // 线上有、本地没有构造器 → 只能 node.raw()
-    assert.deepEqual(json.missingConstructors.sort(), ['loop', 'toolSet']);
+    // 这里的类型要么已有构造器（datasetSearchNode/chatNode/toolSet），
+    // 要么属于 deprecated（loop）→ missing 应为空，loop 落到 deprecatedTypes
+    assert.deepEqual(json.missingConstructors, []);
+    assert.ok(json.deprecatedTypes.some(d => d.type === 'loop'));
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
