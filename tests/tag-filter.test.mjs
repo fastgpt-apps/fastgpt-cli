@@ -179,7 +179,7 @@ test('集成：wf lint 能离线抓到 op 写错（不需要任何网络）', ()
     assert.equal(d.ok, false);
     assert.ok(d.issues.some(i => i.code === 'tag_filter_op_not_allowed'));
     assert.ok(d.issues.every(i => i.fix === 'manual'), '这类问题必须人工改内容，不能标成可自动修');
-    assert.match(d.next, /标签过滤条件写错/, 'next 要指向真正的失败原因，不能只报「0 项」');
+    assert.match(d.next, /标签过滤写错/, 'next 要指向真正的失败原因，不能只报「0 项」');
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
@@ -209,4 +209,29 @@ test('既没 version 也没 match（正常节点）→ 不收集，不报错', (
     inputs: [{ key: 'datasets', value: [{ datasetId: 'ds1', name: 'x' }] }],
   }]);
   assert.equal(got.length, 0);
+});
+
+test('标签过滤校验在核心 validateWorkflow 里（check/build 也会拦，不只是 lint）', async () => {
+  const { validateWorkflow } = await import('../lib/validate.mjs');
+  const nodes = [{
+    nodeId: 'n_ds', flowNodeType: 'datasetSearchNode',
+    inputs: [
+      { key: 'datasets', value: [{ datasetId: 'ds1', name: 'x' }] },
+      { key: 'collectionFilterVersion', value: 'structured' },
+      // 没有 collectionFilterMatch —— 前端显示「选择条件」
+    ],
+  }];
+  const v = validateWorkflow({ nodes, edges: [], chatConfig: { variables: [] } });
+  assert.ok(v.issues.some(i => i.code === 'tag_filter_match_missing'), '核心校验必须覆盖，否则 wf check/build 会放过');
+  assert.match(v.next, /标签过滤写错/);
+});
+
+test('静态断言：bin 不再自己重复实现 tagFilter 校验', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const bin = fs.readFileSync(path.join(root, 'bin', 'fastgpt.mjs'), 'utf8');
+  // 以前 bin 的 lintWorkflow 里有一份，导致 lint 报而 check/build 不报
+  assert.ok(!bin.includes('validateTagFilter(t.raw, { nodeIds'), 'bin 里不该再有一份独立实现');
 });

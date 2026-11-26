@@ -761,49 +761,6 @@ function lintWorkflow(file, flags = {}) {
   const wf = loadWorkflow(file, flags);
   const v = validateWorkflow({ nodes: wf.nodes, edges: wf.edges, chatConfig: wf.chatConfig });
 
-  // 标签过滤条件（tagFilter）的字段组合校验：tagType / op / valueMode 错一个，
-  // 前端就显示成占位（「选择条件」/值栏空白），服务端不报错 —— 必须在 lint 阶段抓。
-  const tagIssues = [];
-  const wfNodeIds = new Set((wf.nodes || []).map(n => n.nodeId));
-  for (const t of collectTagFilters(wf.nodes)) {
-    if (t.missing) {
-      tagIssues.push({
-        code: 'tag_filter_match_missing',
-        where: `nodes[${t.nodeId}].collectionFilterMatch`,
-        message: '有 collectionFilterVersion 却没有 collectionFilterMatch：前端会显示「标签过滤」'
-          + '但没有任何条件，比较方式下拉渲染成占位「选择条件」',
-        fix: 'manual',
-        suggest: '补一个显式关闭的过滤：{ logic:"AND", open:false, conditions:[] }（node.datasetSearch() 现在默认就会输出）',
-      });
-      continue;
-    }
-    const r = validateTagFilter(t.raw, { nodeIds: wfNodeIds });
-    for (const i of r.issues) {
-      tagIssues.push({
-        code: i.code,
-        where: `nodes[${t.nodeId}].${i.where || 'collectionFilterMatch'}`,
-        message: i.message,
-        fix: 'manual',
-        ...(i.suggest ? { suggest: i.suggest } : {}),
-      });
-    }
-    if (t.version && t.version !== r.version) {
-      tagIssues.push({
-        code: 'tag_filter_version_mismatch',
-        where: `nodes[${t.nodeId}].collectionFilterVersion`,
-        message: `collectionFilterVersion=${t.version}，但条件是 ${r.version} 形状（枚举只有 structured / legacy）`,
-        fix: 'manual',
-        suggest: `改成 ${r.version}`,
-      });
-    }
-  }
-  if (tagIssues.length) {
-    v.issues = [...(v.issues || []), ...tagIssues];
-    v.errors = [...(v.errors || []), ...tagIssues.map(i => `${i.where}: ${i.message}`)];
-    v.ok = false;
-    v.next = `${tagIssues.length} 项标签过滤条件写错（服务端不报错但会静默失效）：先看 ${tagIssues[0].where}；`
-      + '拿修正建议：fastgpt ds tag check --file <dsl.json>';
-  }
   const unresolvedModelIds = [];
   for (const n of wf.nodes) {
     for (const inp of n.inputs || []) {
@@ -812,6 +769,7 @@ function lintWorkflow(file, flags = {}) {
       }
     }
   }
+
   return {
     ...wf,
     ok: v.ok,
