@@ -820,11 +820,15 @@ function fixHintsFor(offenders = []) {
   return [...hints];
 }
 
-/** 本地时间 "YYYY-MM-DD HH:mm:ss"，用作唯一版本名（同名版本会被服务端去重，导致「发布成功但版本没变」） */
+/**
+ * 自动版本名：中文 + 简短，版本历史里一眼能看出是什么时候发的。
+ * 格式「更新 11-26 15:24:12」——保留到秒，因为同名版本会被服务端去重
+ * （去重后发布返回 200 但 version/latest 不变，表现为「发布成功但版本没变」）。
+ */
 const versionStamp = () => {
   const d = new Date();
   const p = n => String(n).padStart(2, '0');
-  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+  return `更新 ${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
 };
 
 /** 提交（草稿或发布）。返回服务端结果，不做 out。 */
@@ -2672,20 +2676,23 @@ const commands = {
       const name = wf.raw.name || f.name || path.basename(file).replace(/\.[^.]+$/, '');
       const type = isPlugin ? 'plugin' : 'advanced';
 
-      // ★ 幂等：没有 appId 时先找同名应用复用，别每次 build 都新建一个。
-      //   事故：某 agent 反复 build 同一份 DSL（都没写 appId），团队里堆了 4 个同名
-      //   kb-tagflow.dsl，谁也不知道哪个是当前版本。--new 可强制新建。
+      // ★ 重复检查并拦截：没有 appId 时先查同名应用。
+      //   有同名就报错停下，而不是悄悄新建（堆出一堆同名应用）或悄悄复用
+      //   （可能改错了对象）。让人明确选：update 已有，或 --new 新建。
       if (!f.new) {
         try {
           const apps = await client.post('/api/core/app/listV2', { parentId: null, searchKey: name });
           const same = (apps.list || apps || []).filter(a => a.name === name && a.type === type);
           if (same.length) {
-            appId = same[0]._id;
-            console.error(`\n\u267b\ufe0f  发现同名${type === 'plugin' ? '工具' : '应用'}，复用而不是新建：${appId}（${name}）`);
-            if (same.length > 1) {
-              console.error(`   ⚠️ 团队里有 ${same.length} 个同名应用（${same.map(a => a._id).join(', ')}），已用第一个；多余的建议 fastgpt app delete 清理`);
-            }
-            console.error(`   想强制新建一个：加 --new\n`);
+            fail(`已存在同名${type === 'plugin' ? '工具' : '应用'}：${name}（${same[0]._id}）`, {
+              subtype: 'app_exists',
+              hint: same.length > 1
+                ? `团队里有 ${same.length} 个同名应用：${same.map(a => a._id).join(', ')}。`
+                  + `要改其中一个：fastgpt wf update <appId> ${file}；确实要新建：加 --new`
+                : `要更新它：fastgpt wf update ${same[0]._id} ${file}；确实要新建一个同名的：加 --new`,
+              nextCommand: `fastgpt wf update ${same[0]._id} ${file}`,
+              details: { 同名应用: same.map(a => ({ appId: a._id, name: a.name, type: a.type })) },
+            });
           }
         } catch { /* 查不到就正常新建 */ }
       }

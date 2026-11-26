@@ -54,15 +54,28 @@ test('version 原样透传（4.17.4 起必填，缺了整包被丢弃）', () =>
   assert.equal(draft.version, 'v7');
 });
 
-test('wf build 无 appId 时先查同名复用，--new 才强制新建（静态断言）', async () => {
+test('wf build 无 appId 且同名存在 → 拦截并指向 wf update（不是静默新建/复用）', async () => {
   const fs = await import('node:fs');
   const path = await import('node:path');
   const { fileURLToPath } = await import('node:url');
   const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
   const bin = fs.readFileSync(path.join(root, 'bin', 'fastgpt.mjs'), 'utf8');
   assert.match(bin, /if \(!f\.new\)/, '要有 --new 开关');
-  assert.match(bin, /发现同名.*复用而不是新建/, '要真的按名字查并复用');
-  assert.match(bin, /本次构建失败想清理/, '失败时要告诉人怎么删掉这次新建的应用');
+  assert.match(bin, /subtype: 'app_exists'/, '同名要报 app_exists 并停下');
+  assert.match(bin, /要更新它：fastgpt wf update/, 'hint 要指向 wf update');
+  assert.match(bin, /确实要新建/, '同时给出新建的出口（--new）');
+  assert.match(bin, /本次构建失败想清理/, 'autoCreated 失败时仍要告诉人怎么删');
+});
+
+test('自动版本名是中文简短格式（便于在版本历史里辨认）', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const bin = fs.readFileSync(path.join(root, 'bin', 'fastgpt.mjs'), 'utf8');
+  assert.match(bin, /return `更新 \$\{p\(d\.getMonth\(\) \+ 1\)\}/, '版本名应以「更新 MM-DD HH:mm:ss」开头');
+  // 必须保留秒：同名版本被服务端去重会导致「发布成功但版本没变」
+  assert.ok(bin.includes('getSeconds()'), '版本名要保留到秒，否则同一分钟两次发布会撞名');
 });
 
 test('wf update：必须带 appId，绝不新建（静态断言）', async () => {
