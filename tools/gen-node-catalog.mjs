@@ -23,8 +23,11 @@ if (!catalog.length) {
   process.exit(1);
 }
 
+// 注意：params 也要带上 —— 快照要和实时解析完全一致（tests/p0-regressions 会比对）
 const body = catalog
-  .map(n => `  { ctor: ${JSON.stringify(n.ctor)}, flowNodeType: ${JSON.stringify(n.flowNodeType)}, avatar: ${JSON.stringify(n.avatar)}, templateType: ${JSON.stringify(n.templateType)} }`)
+  .map(n => `  { ctor: ${JSON.stringify(n.ctor)}, flowNodeType: ${JSON.stringify(n.flowNodeType)}, `
+    + `avatar: ${JSON.stringify(n.avatar)}, templateType: ${JSON.stringify(n.templateType)}, `
+    + `params: ${JSON.stringify(n.params || [])} }`)
   .join(',\n');
 
 const file = `// 由 tools/gen-node-catalog.mjs 从 lib/nodes.mjs 生成，请勿手改。
