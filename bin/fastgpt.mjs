@@ -2713,12 +2713,15 @@ const commands = {
 
     // 画布校验：部署成功 ≠ 前端能渲染。默认必跑；结构指纹相同则 5 分钟内复用结果
     const fingerprint = await canvasFingerprint(appId, nodes, edges, chatConfig);
+    // plugin 应用（工具有 pluginInput）的画布节点名与 advanced 不同，ui-check 要区别对待
+    const isPluginApp = nodes.some(n => n.flowNodeType === 'pluginInput');
     const ui = f['no-ui-check']
       ? { ok: true, skipped: '--no-ui-check 显式跳过', verdict: 'skipped' }
       : await (async () => {
           prog('画布渲染校验（起 headless Chrome，通常 2~10s）');
           return checkCanvas(appId, {
             base: getBase(), fingerprint, noCache: f['no-ui-cache'] === false,
+            appType: isPluginApp ? 'plugin' : 'advanced',
             progress: (m, extra) => prog(`  画布：${m}`, extra),
           });
         })();

@@ -49,3 +49,22 @@ test('静态断言：被路由走时不再空等画布（12 次轮询）', () =>
   assert.ok(ui.includes("return t === 'logs' || t === 'publish';"),
     'waitUntil 的 predicate 要能提前识别 tab 漂移');
 });
+
+test('plugin 应用的画布用 nodeCount 判定（EXPECT_NODES 里没有「输入/输出」）', () => {
+  const ui = fs.readFileSync(path.join(root, 'lib', 'ui-check.mjs'), 'utf8');
+  assert.ok(ui.includes("appType = 'advanced'"), 'ui-check 要能区分 plugin 画布');
+  assert.ok(ui.includes('isToolCanvas'), 'plugin 应用不能再用 nodesFound >= 2 判定');
+  // build 要把 appType 传下去
+  const bin = fs.readFileSync(path.join(root, 'bin', 'fastgpt.mjs'), 'utf8');
+  assert.ok(bin.includes("appType: isPluginApp ? 'plugin' : 'advanced'"));
+});
+
+test('显式关闭的标签过滤（open:false + 空 conditions）不该报 no_conditions', async () => {
+  const { validateTagFilter } = await import('../lib/tag-filter.mjs');
+  const r = validateTagFilter({ logic: 'AND', open: false, conditions: [] });
+  assert.equal(r.ok, true, JSON.stringify(r.issues));
+
+  // 没关却空才是问题
+  const bad = validateTagFilter({ logic: 'AND', open: true, conditions: [] });
+  assert.ok(bad.issues.some(i => i.code === 'tag_filter_no_conditions'));
+});
