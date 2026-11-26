@@ -753,6 +753,17 @@ function lintWorkflow(file, flags = {}) {
   const tagIssues = [];
   const wfNodeIds = new Set((wf.nodes || []).map(n => n.nodeId));
   for (const t of collectTagFilters(wf.nodes)) {
+    if (t.missing) {
+      tagIssues.push({
+        code: 'tag_filter_match_missing',
+        where: `nodes[${t.nodeId}].collectionFilterMatch`,
+        message: '有 collectionFilterVersion 却没有 collectionFilterMatch：前端会显示「标签过滤」'
+          + '但没有任何条件，比较方式下拉渲染成占位「选择条件」',
+        fix: 'manual',
+        suggest: '补一个显式关闭的过滤：{ logic:"AND", open:false, conditions:[] }（node.datasetSearch() 现在默认就会输出）',
+      });
+      continue;
+    }
     const r = validateTagFilter(t.raw, { nodeIds: wfNodeIds });
     for (const i of r.issues) {
       tagIssues.push({
@@ -4329,6 +4340,17 @@ const commands = {
     try { const d = await client.get('/api/common/system/getInitData'); isPlus = d?.feConfigs?.isPlus ?? null; } catch {}
 
     const checks = targets.map(t => {
+      if (t.missing) {
+        return {
+          node: t.nodeId, datasets: t.datasetIds, version: t.version || 'structured', ok: false,
+          issues: [{
+            code: 'tag_filter_match_missing',
+            where: 'collectionFilterMatch',
+            message: '有 collectionFilterVersion 却没有 collectionFilterMatch → 前端显示「选择条件」占位',
+            suggest: '补 { logic:"AND", open:false, conditions:[] }',
+          }],
+        };
+      }
       const tags = t.datasetIds?.length
         ? tagMap[t.datasetIds[0]]
         : (datasetId ? tagMap[datasetId] : null);

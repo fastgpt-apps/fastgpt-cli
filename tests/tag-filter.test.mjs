@@ -184,3 +184,29 @@ test('集成：wf lint 能离线抓到 op 写错（不需要任何网络）', ()
     fs.rmSync(home, { recursive: true, force: true });
   }
 });
+
+test('有 version 没 match → tag_filter_match_missing（真实事故）', () => {
+  const dsl = {
+    nodes: [{
+      nodeId: 'n_ds', flowNodeType: 'datasetSearchNode',
+      inputs: [
+        { key: 'datasets', value: [{ datasetId: 'ds1', name: 'x' }] },
+        { key: 'collectionFilterVersion', value: 'structured' },
+        // 故意不给 collectionFilterMatch —— 以前这里直接跳过，前端显示「选择条件」
+      ],
+    }],
+    edges: [],
+  };
+  const got = collectTagFilters(dsl.nodes);
+  assert.equal(got.length, 1);
+  assert.equal(got[0].missing, true, '缺 match 的节点必须被暴露出来');
+  assert.equal(got[0].version, 'structured');
+});
+
+test('既没 version 也没 match（正常节点）→ 不收集，不报错', () => {
+  const got = collectTagFilters([{
+    nodeId: 'n_ok', flowNodeType: 'datasetSearchNode',
+    inputs: [{ key: 'datasets', value: [{ datasetId: 'ds1', name: 'x' }] }],
+  }]);
+  assert.equal(got.length, 0);
+});

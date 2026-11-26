@@ -22,30 +22,33 @@ test('默认输出完整字段集（与前端模板对齐，缺字段会被画�
     assert.ok(keys.includes(k), `缺少字段 ${k}`);
   }
   assert.equal(n.flowNodeType, 'datasetSearchNode');
-  assert.equal(keys.includes('collectionFilterMatch'), false, '没给 tagFilter 就不该输出该字段');
+  // ★ collectionFilterMatch 必须始终存在：有 version 没 match 时前端会显示占位「选择条件」
+  assert.equal(keys.includes('collectionFilterMatch'), true, 'match 必须始终输出（否则前端显示「选择条件」占位）');
+  assert.deepEqual(n.inputs.find(i => i.key === 'collectionFilterMatch').value,
+    { logic: 'AND', open: false, conditions: [] }, '不配过滤时给一个显式关闭的空条件');
 });
 
 test('tagFilter 结构化写法：序列化成 JSON 字符串，version=structured', () => {
   const filter = { logic: 'OR', open: true, conditions: [{ tag: '用户组', tagType: 'string', op: 'in', value: ['张三', '李四'] }] };
   const n = node.datasetSearch('n_s', { datasets: ds, question: q, tagFilter: filter });
   const match = n.inputs.find(i => i.key === 'collectionFilterMatch');
-  assert.equal(match.valueType, 'string');
+  assert.equal(match.valueType, 'object', '线上存的是对象，不是 JSON 字符串');
   assert.equal(match.isPro, true, '标签过滤是商业版字段，要带 isPro（前端据此判断是否显示）');
   assert.deepEqual(match.renderTypeList, ['datasetTagFilter', 'reference']);
-  assert.deepEqual(JSON.parse(match.value), filter);
+  assert.deepEqual(match.value, filter);
   assert.equal(n.inputs.find(i => i.key === 'collectionFilterVersion').value, 'structured');
 });
 
 test('tagFilter 老写法（tags 对象）自动推断 version=legacy（枚举值不是 classic）', () => {
   const n = node.datasetSearch('n_s', { datasets: ds, question: q, tagFilter: { tags: { 用户组: ['张三'] } } });
   assert.equal(n.inputs.find(i => i.key === 'collectionFilterVersion').value, 'legacy');
-  assert.deepEqual(JSON.parse(n.inputs.find(i => i.key === 'collectionFilterMatch').value), { tags: { 用户组: ['张三'] } });
+  assert.deepEqual(n.inputs.find(i => i.key === 'collectionFilterMatch').value, { tags: { 用户组: ['张三'] } });
 });
 
 test('tagFilter 传 JSON 字符串原样透传；显式 version 优先', () => {
   const raw = '{"logic":"AND","open":true,"conditions":[]}';
   const n = node.datasetSearch('n_s', { datasets: ds, question: q, tagFilter: raw, tagFilterVersion: 'structured' });
-  assert.equal(n.inputs.find(i => i.key === 'collectionFilterMatch').value, raw);
+  assert.deepEqual(n.inputs.find(i => i.key === 'collectionFilterMatch').value, JSON.parse(raw));
   assert.equal(n.inputs.find(i => i.key === 'collectionFilterVersion').value, 'structured');
 });
 
