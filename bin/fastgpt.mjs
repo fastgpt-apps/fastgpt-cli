@@ -101,7 +101,7 @@ const INTENT_ROUTES = [
   { intent: '部署/更新工作流并一次验完', cmd: 'fastgpt wf verify <file>', note: 'lint→校验→部署→diff→运行时→画布，影子应用跑完即删', keys: ['部署', '发布', '验证', 'build', 'verify', '上线'] },
   { intent: '只校验、不落库（先确认 ID 是不是真的）', cmd: 'fastgpt wf check <file>', note: '结构+渲染契约+本实例真实 modelId/datasetId；不建应用、不写不发布', keys: ['校验', 'dry-run', 'dryrun', '检查', 'check', '不落库'] },
   { intent: '真跑一次对话/工作流看输出', cmd: 'fastgpt wf check-run <appId> -q "问题"', note: '抓未替换变量与空回答；--variables 传参', keys: ['运行', '测试', 'check', 'flowtest', '调用', '跑'] },
-  { intent: '写 DSL 前先摸清这个环境支持什么', cmd: 'fastgpt context --brief', note: '线上节点清单 + 本地构造器 + 哪些只能 node.raw() 手拼', keys: ['上下文', 'context', '支持哪些节点', '能力'] },
+  { intent: '这实例支持哪些节点、哪些要手写', cmd: 'fastgpt context --brief', note: '线上节点枚举 + 缺构造器清单（只能 node.raw）', keys: ['上下文', 'context', '支持哪些节点', '能力'] },
   { intent: '查某节点支持哪些字段、怎么写字', cmd: 'fastgpt schema <节点类型>', note: '如 schema datasetSearch；含 ctor/fields/枚举/示例', keys: ['节点', '字段', '标签过滤', 'datasetsearch', 'schema', '怎么写'] },
   { intent: '拉线上前端节点模板与枚举快照', cmd: 'fastgpt dsl pull', note: '存版本化快照并 diff，平台升级后先跑这个', keys: ['快照', '模板', 'pull', '枚举'] },
   { intent: '知识库打标签 / 按标签筛文档', cmd: 'fastgpt ds tag list|set|batch <datasetId>', note: '标签即权限的落点；搜索节点用 tagFilter 过滤', keys: ['标签', 'tag', '权限', '筛选'] },
@@ -161,13 +161,12 @@ const COMMAND_DOC = {
   },
   'context': {
     usage: 'fastgpt context [--brief] [--node <ctor>] ',
-    about: '构建上下文包：环境 + 线上节点枚举（wf nodes 缓存）+ 本地构造器及参数 + 缺构造器的节点清单（只能 node.raw 手拼）。',
+    about: '只回答 schema 回答不了的那件事：这个实例支持哪些节点、哪些没有构造器（只能 node.raw 手拼）。字段细节用 schema，自动修复由 build 做。',
     flags: {
-      '--brief': '只给三份清单（构造器名/线上类型/缺构造器），省 token',
+      '--brief': '不列 types 全量，只给数量和缺构造器清单（626 字节）',
       '--node <ctor>': '看单个构造器的参数表（如 --node datasetSearch）',
-      '--online': '（占位）现抓线上清单请用 fastgpt wf nodes',
     },
-    output: 'env / nodes{constructors[],online,missingConstructors[]} / contracts / next',
+    output: 'env{base,account,systemVersion} / online{count,types?,scannedAt?} / missingConstructors[] / next',
     examples: ['fastgpt context --brief', 'fastgpt context --node datasetSearch'],
   },
   'wf check': {
@@ -2803,54 +2802,23 @@ const commands = {
       return;
     }
 
-    const brief = f.brief === true;
-    const env = {
-      base: getBase() || null,
-      account: ACCOUNT.name || null,
-      configured: isConfigured(),
-      systemVersion: online?.systemVersion || null,
-    };
-
-    if (brief) {
-      out({
-        ok: true, env,
-        constructors: catalog.map(n => n.ctor),
-        online: onlineTypes.length ? { count: onlineTypes.length, scannedAt: online.scannedAt } : null,
-        missingConstructors: missing,
-        next: 'fastgpt context --node <ctor> 看单个节点的参数；fastgpt schema <ctor> 看字段枚举',
-      });
-      return;
-    }
+    // 只保留「别处拿不到」的三样：
+    //   ① 这个实例支持哪些节点（版本差异，本地静态清单看不出来）
+    //   ② 哪些节点没有构造器（只能 node.raw() 手拼）
+    //   ③ 实例版本
+    // 字段细节在 schema、自动修复在 build/lint、命令清单在 help —— 都不在这儿重复。
+    const env = { base: getBase() || null, account: ACCOUNT.name || null, systemVersion: online?.systemVersion || null };
 
     out({
       ok: true,
       env,
-      nodes: {
-        constructors: catalog.map(n => ({
-          ctor: n.ctor,
-          type: n.flowNodeType,
-          // 未给默认值的参数：源码里没默认值 ≠ 逻辑必填，但漏了通常会生成空输入
-          params: n.params?.map(p => (p.noDefault ? p.name : `${p.name}?`)) || [],
-        })),
-        online: onlineTypes.length
-          ? { count: onlineTypes.length, types: onlineTypes, scannedAt: online.scannedAt, source: 'cache（wf nodes 写入）' }
-          : { count: 0, hint: env.configured ? '还没有线上节点清单缓存：跑 fastgpt wf nodes（起 Chrome，约 10~20s）' : '先 fastgpt init' },
-        missingConstructors: missing,
-        ...(missing.length
-          ? { note: `线上有 ${missing.length} 种节点没有构造器，只能用 node.raw({ node: {...} }) 手拼（无构造期保护）` }
-          : {}),
-      },
-      contracts: {
-        handles: 'edge(source, target) 会自动生成 handle id，不要手写',
-        publish: 'DSL 里 publish 不写=false 才不发布；默认发布',
-        valueTypes: 'schema <节点> 的 outputsContract 里查完整枚举',
-        tagFilter: '标签过滤用 schema datasetSearch；校验用 ds tag check --file <dsl>',
-      },
-      next: [
-        '不看细节就写 → 直接 wf lint 后再 wf check',
-        '查字段/枚举 → fastgpt schema <ctor>',
-        '查线上节点清单 → fastgpt wf nodes',
-      ],
+      online: onlineTypes.length
+        ? { count: onlineTypes.length, scannedAt: online.scannedAt, ...(f.brief ? {} : { types: onlineTypes }) }
+        : { count: 0, hint: env.base ? '跑 fastgpt wf nodes 抓一次（写缓存，之后秒回）' : '先 fastgpt init' },
+      missingConstructors: missing,
+      next: missing.length
+        ? `${missing.length} 种节点没有构造器，只能 node.raw({ node: {...} }) 手拼`
+        : '构造器覆盖了线上全部节点',
     });
   },
 
@@ -5329,7 +5297,7 @@ const commands = {
         init: ['首次使用运行：fastgpt init（配置地址 + 登录）'],
         start: ['根据当前环境与目录状态，告诉你下一步该敲哪一条命令'],
         doctor: ['环境自检：检查地址/登录/模型/知识库是否就绪'],
-        context: ['构建上下文包：本环境支持哪些节点 + 本地能用哪些构造器 + 缺构造器的节点清单', 'context --node <ctor>  看单个节点的参数', 'context --brief  只给清单（省 token）'],
+        context: ['本实例支持哪些节点、哪些没有构造器（只能 node.raw 手拼）', 'context --brief  只给数量 + 缺构造器清单', 'context --node <ctor>  单构造器参数表'],
         schema: [
           '输出 DSL 能力清单：节点类型 / 必填字段 / 最小示例（给 agent 用，不用读源码）',
           'schema <节点类型>  只看该节点（如 schema code / schema ifElse）；不接受命令名、不接受 app.create',

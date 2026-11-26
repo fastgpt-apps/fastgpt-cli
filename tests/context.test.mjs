@@ -23,12 +23,14 @@ function run(args, env = {}) {
   return { json: (() => { try { return JSON.parse(r.stdout); } catch { return null; } })(), raw: r.stdout + r.stderr, status: r.status };
 }
 
-test('无缓存也能用：给出构造器清单并说明怎么补线上清单', () => {
+test('无缓存也能用：说明怎么补线上清单（只给三样，不重复 schema）', () => {
   const { json } = run(['context', '--brief']);
   assert.equal(json.ok, true);
-  assert.ok(json.constructors.includes('datasetSearch'));
-  assert.equal(json.online, null);
-  assert.equal(json.constructors.length, localNodeCatalog().length);
+  assert.equal(json.online.count, 0);
+  assert.ok(json.online.hint);
+  // 字段/参数细节归 schema，自动修复归 build，这里不该再重复一遍
+  assert.equal(json.constructors, undefined);
+  assert.equal(json.contracts, undefined);
 });
 
 test('有缓存时给出线上枚举与「缺构造器」清单', () => {
@@ -46,6 +48,7 @@ test('有缓存时给出线上枚举与「缺构造器」清单', () => {
 
     const { json } = run(['context', '--brief'], { FASTGPT_HOME: home });
     assert.equal(json.online.count, 5);
+    assert.deepEqual(json.env, { base: 'https://cloud.fastgpt.cn', account: 'cloud', systemVersion: '4.18.0.3' });
     // 线上有、本地没有构造器 → 只能 node.raw()
     assert.deepEqual(json.missingConstructors.sort(), ['formInput', 'loop']);
   } finally {
