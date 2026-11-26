@@ -76,3 +76,16 @@ test('-m 像 git commit -m：优先于自动摘要（静态断言）', async () 
   // 自动摘要路径要提示怎么写 -m
   assert.match(bin, /想自定义版本名：fastgpt wf update/, '没写 -m 时要提示可以怎么写');
 });
+
+test('wf build --appId（更新场景）也自动生成摘要版本名（静态断言）', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const bin = fs.readFileSync(path.join(root, 'bin', 'fastgpt.mjs'), 'utf8');
+  // 抽出的公共函数，update 与 build 共用
+  assert.match(bin, /async function autoVersionName\(appId, nodes, edges\)/, '要有公共的摘要函数');
+  // build 在「非新建」且没给版本名时用它
+  assert.match(bin, /if \(!finalVersionName && !autoCreated\)/, 'build 更新场景要自动取名');
+  assert.match(bin, /是在更新已有应用/, '拿不到摘要时要提示可以写 -m 或改用 wf update');
+});

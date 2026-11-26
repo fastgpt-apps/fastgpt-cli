@@ -858,6 +858,30 @@ async function waitForStoredWorkflow(appId, { expectNodes = null, timeoutMs = 40
   return { saved, attempts, ms: Date.now() - t0, matched: !!saved && (expectNodes === null || (saved.nodes || []).length === expectNodes) };
 }
 
+/**
+ * 自动版本名：对比线上现状生成「改了什么」的中文摘要。
+ * 任何走「更新已有应用」的路径都该用它 —— 否则版本历史里只有时间戳。
+ * @returns {Promise<string|null>} 拿不到线上现状时返回 null（调用方退回时间戳）
+ */
+async function autoVersionName(appId, nodes, edges) {
+  try {
+    const cur = await client.get(`/api/core/app/detail?appId=${appId}`);
+    const { summary, details } = summarizeWorkflowChange(
+      { nodes: cur.nodes || [], edges: cur.edges || [] },
+      { nodes, edges },
+    );
+    const d = new Date();
+    const p2 = n => String(n).padStart(2, '0');
+    if (details.length) {
+      process.stderr.write(`· 本次改动：${details.slice(0, 8).join(' / ')}${details.length > 8 ? ' …' : ''}\n`);
+      process.stderr.write(`  想自定义版本名：-m "一句话说明改了什么"\n`);
+    }
+    return `${summary} ${p2(d.getMonth() + 1)}-${p2(d.getDate())} ${p2(d.getHours())}:${p2(d.getMinutes())}`;
+  } catch {
+    return null;
+  }
+}
+
 async function deployWorkflow({ appId, nodes, edges, chatConfig, versionName, publish = true }) {
   // ★ version 字段（如 "v2"）：4.17.4 起 publish 必填。缺了服务端返回 200 但整包被丢弃，
   //   表现为「wf build 全绿、version/latest 一直是老版本、OpenAPI 跑的是旧参数」。
@@ -2716,10 +2740,20 @@ const commands = {
     }
 
     const published = wf.raw.publish !== false;
+    // 更新已有应用（--appId 或 DSL 里带 appId）却没给版本名：自动生成中文摘要。
+    // agent 习惯用 `wf build --appId` 更新，以前这条路版本名只有时间戳。
+    let finalVersionName = wf.raw.versionName || f.m || f.message || f.versionName;
+    if (!finalVersionName && !autoCreated) {
+      finalVersionName = await autoVersionName(appId, nodes, edges);
+      if (!finalVersionName) {
+        console.error('\n💡 这是在更新已有应用。用 `-m "改了什么"` 或 `wf update` 可以让版本名带上说明。\n');
+      }
+    }
+
     prog('提交工作流', `${nodes.length} 节点 → ${appId}${published ? '（草稿+发布）' : '（仅草稿）'}`);
     const deployed = await deployWorkflow({
       appId, nodes, edges, chatConfig,
-      versionName: wf.raw.versionName || f.m || f.message || f.versionName,
+      versionName: finalVersionName,
       publish: published,
     });
     prog('提交完成，回读校验通过',
