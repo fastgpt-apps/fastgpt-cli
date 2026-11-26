@@ -80,3 +80,46 @@ test('没开 isResponseAnswerText 又没 answer 时仍然警告', () => {
   const v = validateWorkflow({ nodes, edges: [edge('n_start', 'n_tools')], chatConfig: { variables: [] } });
   assert.ok(v.warnings.some(w => w.includes('没有被 answerNode 引用')));
 });
+
+test('toolParams 的 outputs 要随 inputs 自动补齐（否则下游引用悬空）', async () => {
+  const { normalizeWorkflow, validateWorkflow, edge } = await import('../lib/validate.mjs');
+  const nodes = [
+    { nodeId: 'n_start', flowNodeType: 'workflowStart', inputs: [{ key: 'userChatInput', valueType: 'string', value: '' }] },
+    { nodeId: 'n_tools', flowNodeType: 'tools', inputs: [{ key: 'isResponseAnswerText', value: true }] },
+    {
+      nodeId: 'n_tp', flowNodeType: 'toolParams',
+      // 只有 3 个 input 有 output；docType/dateFrom 是后加的，漏了 output
+      inputs: [
+        { key: 'needtag', valueType: 'boolean', selectedType: 'agentGenerated', value: null },
+        { key: 'docType', valueType: 'arrayString', selectedType: 'agentGenerated', value: null },
+        { key: 'dateFrom', valueType: 'number', selectedType: 'agentGenerated', value: null },
+      ],
+      outputs: [{ id: 'needtag', key: 'needtag', type: 'static', valueType: 'boolean' }],
+    },
+  ];
+  const edges = [
+    edge('n_start', 'n_tools'),
+    { source: 'n_tools', sourceHandle: 'selectedTools', target: 'n_tp', targetHandle: 'selectedTools' },
+  ];
+  const { nodes: fixed, fixes } = normalizeWorkflow({ nodes, edges, chatConfig: { variables: [] } });
+  const tp = fixed.find(n => n.nodeId === 'n_tp');
+  assert.deepEqual(tp.outputs.map(o => o.key), ['needtag', 'docType', 'dateFrom']);
+  assert.equal(fixes.filter(f => f.where.includes('outputs')).length, 2);
+
+  // 补齐之后，引用这些输出才是合法的
+  const v = validateWorkflow({ nodes: fixed, edges, chatConfig: { variables: [] } });
+  assert.ok(!v.issues.some(i => i.code === 'tag_filter_reference_output_unknown'));
+});
+
+test('引用 toolParams 未声明的输出 → 报 output_unknown（悬空引用）', async () => {
+  const { validateTagFilter } = await import('../lib/tag-filter.mjs');
+  const outputMap = new Map([['n_tp', new Set(['needtag', 'typetag'])]]);
+  const r = validateTagFilter({
+    logic: 'AND', open: true,
+    conditions: [{ tag: '日期', tagType: 'datetime', op: '$gt', valueMode: 'reference', value: ['n_tp', 'dateFrom'] }],
+  }, { nodeIds: new Set(['n_tp']), outputMap });
+  const issue = r.issues.find(i => i.code === 'tag_filter_reference_output_unknown');
+  assert.ok(issue, JSON.stringify(r.issues));
+  assert.match(issue.message, /dateFrom/);
+  assert.match(issue.message, /needtag, typetag|typetag, needtag/);
+});
