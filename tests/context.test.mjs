@@ -42,7 +42,9 @@ test('有缓存时给出线上枚举与「缺构造器」清单', () => {
     fs.writeFileSync(path.join(acc, 'node-catalog.json'), JSON.stringify({
       base: 'https://cloud.fastgpt.cn', systemVersion: '4.18.0.3',
       scannedAt: '2026-11-26T00:00:00Z',
-      types: ['workflowStart', 'datasetSearchNode', 'chatNode', 'formInput', 'loop'],
+      // 注意：formInput/userSelect/datasetConcat/stopTool 已经有构造器了，
+      // 这里改用确实还没构造器的类型（loop / toolSet）
+      types: ['workflowStart', 'datasetSearchNode', 'chatNode', 'loop', 'toolSet'],
     }));
     fs.writeFileSync(path.join(home, 'active'), 'cloud');
 
@@ -50,7 +52,7 @@ test('有缓存时给出线上枚举与「缺构造器」清单', () => {
     assert.equal(json.online.count, 5);
     assert.deepEqual(json.env, { base: 'https://cloud.fastgpt.cn', account: 'cloud', systemVersion: '4.18.0.3' });
     // 线上有、本地没有构造器 → 只能 node.raw()
-    assert.deepEqual(json.missingConstructors.sort(), ['formInput', 'loop']);
+    assert.deepEqual(json.missingConstructors.sort(), ['loop', 'toolSet']);
   } finally {
     fs.rmSync(home, { recursive: true, force: true });
   }
