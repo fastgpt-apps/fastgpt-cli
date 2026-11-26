@@ -241,10 +241,13 @@ const COMMAND_DOC = {
     examples: ['fastgpt chat records 6b05... ab1795570229170y7r --width 500'],
   },
   'chat trace': {
-    usage: 'fastgpt chat trace <appId> <chatId> <dataId> [--verbose]',
-    about: '单条 AI 回复的节点级轨迹（工作流消息日志）：每个节点的耗时/错误/引用条数与来源文件名，并指出最慢节点。',
-    flags: { '--verbose': '附带每个节点的原始 response（体积大）' },
-    output: 'ok / nodeCount / totalRunningTime / slowest / nodes[{nodeId,name,type,runningTime,quotes,sources,error}]',
+    usage: 'fastgpt chat trace <appId> <chatId> <dataId> [--all-children] [--verbose]',
+    about: '单条 AI 回复的节点级轨迹：每节点耗时/错误/引用来源；工具调用（tools/agent）内部子节点默认展开（含 AI 生成的参数值）。',
+    flags: {
+      '--all-children': '工具内部子节点全部列出（默认只留有耗时/有错/带参数的）',
+      '--verbose': '附带每个节点的原始 response（体积很大）',
+    },
+    output: 'ok / nodeCount / totalRunningTime / slowest / nodes[{nodeId,name,type,runningTime,quotes,sources,children[],childrenCount,error}]',
     examples: ['fastgpt chat trace 6b05... ab1795... qBrRFjlgB9RRlECi'],
   },
   'wf diff': {
@@ -5286,21 +5289,49 @@ const commands = {
     const dataId = f.dataId || f['data-id'] || args[2];
     if (!appId || !chatId || !dataId) fail('用法: chat trace <appId> <chatId> <dataId> [--verbose]');
     const res = await client.get(`/api/core/chat/record/getResData?appId=${appId}&chatId=${chatId}&dataId=${dataId}`);
-    const rows = (res || []).map(n => ({
+
+    // 节点精简视图。注意 childrenResponses —— 工具调用（tools/agent）的内部节点
+    // 全在这层扁平数组里（toolParams / ifElse / httpRequest / datasetSearch…），
+    // 以前完全没输出，等于看不到工具内部到底跑了什么。
+    const simplifyNode = n => ({
       nodeId: n.nodeId,
-      name: n.moduleName,
+      name: n.moduleName || n.nodeId,
       type: n.moduleType,
       runningTime: n.runningTime,
-      ...(n.error ? { error: n.error } : {}),
+      ...(n.error ? { error: String(n.error).slice(0, 200) } : {}),
       ...(n.total !== undefined ? { total: n.total } : {}),
       ...(Array.isArray(n.quoteList) ? { quotes: n.quoteList.length, sources: summarizeQuoteSources(n.quoteList) } : {}),
-      ...(f.verbose ? { response: n } : {}),
-    }));
-    const slowest = [...rows].filter(r => typeof r.runningTime === 'number').sort((a, b) => b.runningTime - a.runningTime)[0];
+      // 工具内部最关键的两样：AI 生成的参数值、模型收尾原因
+      ...(n.toolParamsResult ? { toolParamsResult: n.toolParamsResult } : {}),
+      ...(n.answerText ? { answerText: String(n.answerText).slice(0, 160) } : {}),
+      ...(n.finishReason ? { finishReason: n.finishReason } : {}),
+    });
+
+    const rows = (res || []).map(n => {
+      const row = simplifyNode(n);
+      const kids = Array.isArray(n.childrenResponses) ? n.childrenResponses : null;
+      if (kids && kids.length) {
+        row.childrenCount = kids.length;
+        // 默认只留有意义的子节点（有耗时 / 有错 / 带了 toolParamsResult），
+        // 工具循环常产生几十个 0ms 的 ifElse/toolParams，全列出来反而看不清。
+        const meaningful = f['all-children'] || f.verbose
+          ? kids
+          : kids.filter(c => (c.runningTime || 0) >= 0.1 || c.error || c.toolParamsResult || Array.isArray(c.quoteList));
+        row.children = meaningful.map(simplifyNode);
+        if (meaningful.length < kids.length) row.childrenFiltered = `${kids.length} → ${meaningful.length}（--all-children 看全部）`;
+      }
+      if (f.verbose) row.response = n;
+      return row;
+    });
+    // 最慢节点要把工具内部子节点也算进去，否则只会看到「工具调用 6.61s」这种粗粒度
+    const allRows = rows.flatMap(r => [r, ...(r.children || [])]);
+    const slowest = [...allRows]
+      .filter(r => typeof r.runningTime === 'number')
+      .sort((a, b) => b.runningTime - a.runningTime)[0];
     out({
       ok: true, appId, chatId, dataId, nodeCount: rows.length,
       totalRunningTime: rows.reduce((s, r) => s + (r.runningTime || 0), 0),
-      ...(slowest ? { slowest: { node: slowest.nodeId, name: slowest.name, runningTime: slowest.runningTime } } : {}),
+      ...(slowest ? { slowest: { node: slowest.nodeId, name: slowest.name, type: slowest.type, runningTime: slowest.runningTime } } : {}),
       nodes: rows,
     });
   },

@@ -69,3 +69,18 @@ test('help 的分组优先于意图匹配（help chat 不能被 chatConfig 子�
   assert.ok(groupAt > 0 && intentAt > 0);
   assert.ok(groupAt < intentAt, '组名必须比意图匹配先判断，否则 help chat 会命中含 chatConfig 的意图');
 });
+
+test('chat trace 展开工具内部的 childrenResponses（否则看不到工具跑了什么）', () => {
+  const src = fs.readFileSync(bin, 'utf8');
+  const block = src.slice(src.indexOf("async 'chat trace'"), src.indexOf("async 'apikey create'"));
+  assert.ok(block.includes('childrenResponses'), '必须读 childrenResponses');
+  assert.ok(block.includes('toolParamsResult'), '要带出 AI 生成的参数值');
+  assert.ok(block.includes("f['all-children']"), '要有 --all-children 开关');
+  assert.ok(block.includes('childrenFiltered'), '过滤子节点时要说明过滤了多少');
+});
+
+test('chat trace 的最慢节点把子节点算进去（否则只看到「工具调用 69s」）', () => {
+  const src = fs.readFileSync(bin, 'utf8');
+  const block = src.slice(src.indexOf("async 'chat trace'"), src.indexOf("async 'apikey create'"));
+  assert.ok(block.includes('allRows = rows.flatMap'), 'slowest 要遍历子节点');
+});
