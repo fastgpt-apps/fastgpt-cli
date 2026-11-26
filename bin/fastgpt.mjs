@@ -151,7 +151,8 @@ const COMMAND_DOC = {
     flags: {
       '--dry-run': '同 wf check（保留兼容）；新写法直接用 fastgpt wf check <file>',
       '--no-inline-consts': '关闭 canEdit 常量自动内联',
-      '--appId <id>': '文件里没有 appId 时用它',
+      '--appId <id>': '文件里没有 appId 时用它（优先于同名复用）',
+      '--new': '没有 appId 时强制新建应用（默认会先找同名应用复用，避免重复堆积）',
       '--no-model-check': '跳过 modelId 存在性校验（只校验 24 位格式，跨实例迁移时可能要用）',
       '--refresh-model': '忽略 modelId 缓存，实时重扫本实例（登录时已自动预热）',
       '--quiet': '关闭 stderr 阶段进度（默认每阶段一行，agent 据此判断「在跑」还是「卡死」）'
@@ -2696,13 +2697,35 @@ const commands = {
     if (!appId) {
       const isPlugin = nodes.length > 0 && nodes.every(n => n.flowNodeType !== 'workflowStart') && nodes.some(n => n.flowNodeType === 'pluginInput');
       const name = wf.raw.name || f.name || path.basename(file).replace(/\.[^.]+$/, '');
-      appId = await client.post('/api/core/app/create', {
-        name, type: isPlugin ? 'plugin' : 'advanced',
-        avatar: 'core/app/type/workflowFill', intro: wf.raw.intro || ''
-      });
-      autoCreated = true;
-      console.error(`\n\u2795 未提供 appId，已自动新建${isPlugin ? '工具(plugin)' : '应用(advanced)'}：${appId}（${name}）`);
-      console.error(`   后续可直接用这个 appId，或把它写进 DSL 的 "appId" 字段避免重复建。\n`);
+      const type = isPlugin ? 'plugin' : 'advanced';
+
+      // ★ 幂等：没有 appId 时先找同名应用复用，别每次 build 都新建一个。
+      //   事故：某 agent 反复 build 同一份 DSL（都没写 appId），团队里堆了 4 个同名
+      //   kb-tagflow.dsl，谁也不知道哪个是当前版本。--new 可强制新建。
+      if (!f.new) {
+        try {
+          const apps = await client.post('/api/core/app/listV2', { parentId: null, searchKey: name });
+          const same = (apps.list || apps || []).filter(a => a.name === name && a.type === type);
+          if (same.length) {
+            appId = same[0]._id;
+            console.error(`\n\u267b\ufe0f  发现同名${type === 'plugin' ? '工具' : '应用'}，复用而不是新建：${appId}（${name}）`);
+            if (same.length > 1) {
+              console.error(`   ⚠️ 团队里有 ${same.length} 个同名应用（${same.map(a => a._id).join(', ')}），已用第一个；多余的建议 fastgpt app delete 清理`);
+            }
+            console.error(`   想强制新建一个：加 --new\n`);
+          }
+        } catch { /* 查不到就正常新建 */ }
+      }
+
+      if (!appId) {
+        appId = await client.post('/api/core/app/create', {
+          name, type, avatar: 'core/app/type/workflowFill', intro: wf.raw.intro || ''
+        });
+        autoCreated = true;
+        console.error(`\n\u2795 未提供 appId，已自动新建${isPlugin ? '工具(plugin)' : '应用(advanced)'}：${appId}（${name}）`);
+        console.error(`   后续可直接用这个 appId，或把它写进 DSL 的 "appId" 字段避免重复建。`);
+        console.error(`   本次构建失败想清理：fastgpt app delete ${appId}\n`);
+      }
     }
 
     const published = wf.raw.publish !== false;

@@ -53,3 +53,14 @@ test('version 原样透传（4.17.4 起必填，缺了整包被丢弃）', () =>
   const [draft] = publishRequestBodies({ ...wf, version: 'v7' });
   assert.equal(draft.version, 'v7');
 });
+
+test('wf build 无 appId 时先查同名复用，--new 才强制新建（静态断言）', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const bin = fs.readFileSync(path.join(root, 'bin', 'fastgpt.mjs'), 'utf8');
+  assert.match(bin, /if \(!f\.new\)/, '要有 --new 开关');
+  assert.match(bin, /发现同名.*复用而不是新建/, '要真的按名字查并复用');
+  assert.match(bin, /本次构建失败想清理/, '失败时要告诉人怎么删掉这次新建的应用');
+});
