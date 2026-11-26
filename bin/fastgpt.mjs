@@ -105,6 +105,7 @@ const INTENT_ROUTES = [
   { intent: '知识库打标签 / 按标签筛文档', cmd: 'fastgpt ds tag list|set|batch <datasetId>', note: '标签即权限的落点；搜索节点用 tagFilter 过滤', keys: ['标签', 'tag', '权限', '筛选'] },
   { intent: '拿 modelId（24 位 ObjectId）', cmd: 'fastgpt model id', note: '从团队已配模型的应用里提取，账号级缓存', keys: ['模型', 'modelid', 'model', '模型id'] },
   { intent: '多实例 / 多客户切换', cmd: 'fastgpt account use <name>｜--account <name>', note: '凭据按账号隔离，项目可绑定 .fastgpt/account', keys: ['账号', '实例', '切换', 'account', '多客户'] },
+  { intent: '看线上跑过的对话/日志、定位哪步慢或报错', cmd: 'fastgpt chat logs <appId> → chat records → chat trace', note: '日志列表 → 会话消息 → 单条回复的节点级轨迹', keys: ['日志', 'log', '对话记录', '线上', '排查', '轨迹', 'trace'] },
   { intent: '检查环境是否就绪、缺什么', cmd: 'fastgpt doctor', note: '地址/登录/模型/知识库逐项检查并给 next', keys: ['自检', '环境', 'doctor', '就绪'] },
   { intent: '不知道敲什么', cmd: 'fastgpt start', note: '按当前目录与登录状态给出下一条命令', keys: ['开始', '下一步', 'start'] }
 ];
@@ -183,6 +184,36 @@ const COMMAND_DOC = {
     },
     output: 'verdict:all_passed | {ok:false, failedAt, hint, steps}',
     examples: ['fastgpt wf verify wf.json --inline-consts --ui-cmd \'node scripts/check-ui.mjs {appId}\'']
+  },
+  'chat logs': {
+    usage: 'fastgpt chat logs <appId> [--days 7] [--from ISO] [--to ISO] [--size 20] [--page 1] [--search 词] [--error] [--source api,online] [--feedback good|bad|has_feedback]',
+    about: '应用对话日志列表：每个会话的标题/来源/消息数/报错数/耗时/积分/版本/成员。线上排查的第一站。',
+    flags: {
+      '--days <n>': '时间窗口，默认 7 天',
+      '--from/--to <ISO>': '精确时间范围（优先于 --days）',
+      '--search 词': '按对话内容搜索（chatSearch）',
+      '--error': '只看有报错的会话（errorFilter=has_error）',
+      '--source api,online': '按来源筛选',
+      '--feedback good|bad|has_feedback': '按用户反馈筛选',
+      '--size <n>': '每页条数（≤100，默认 20）',
+      '--page <n>': '第几页',
+    },
+    output: 'ok / total / range / list[{chatId,title,source,messageCount,errorCount,totalPoints,avgResponseTime,createTime,versionName,member}]',
+    examples: ['fastgpt chat logs 6b05... --days 30 --error', 'fastgpt chat logs 6b05... --search 招标 --size 5'],
+  },
+  'chat records': {
+    usage: 'fastgpt chat records <appId> <chatId> [--size 20] [--page 1] [--width 200]',
+    about: '某个会话的全部消息（Human/AI 交替）。拿 dataId 去 chat trace 看该次运行的节点轨迹。',
+    flags: { '--size <n>': '每页条数', '--page <n>': '第几页', '--width <n>': '正文截断长度（默认 200 字）' },
+    output: 'ok / total / list[{role,dataId,time,chars,text,error}]',
+    examples: ['fastgpt chat records 6b05... ab1795570229170y7r --width 500'],
+  },
+  'chat trace': {
+    usage: 'fastgpt chat trace <appId> <chatId> <dataId> [--verbose]',
+    about: '单条 AI 回复的节点级轨迹（工作流消息日志）：每个节点的耗时/错误/引用条数与来源文件名，并指出最慢节点。',
+    flags: { '--verbose': '附带每个节点的原始 response（体积大）' },
+    output: 'ok / nodeCount / totalRunningTime / slowest / nodes[{nodeId,name,type,runningTime,quotes,sources,error}]',
+    examples: ['fastgpt chat trace 6b05... ab1795... qBrRFjlgB9RRlECi'],
   },
   'wf diff': {
     usage: 'fastgpt wf diff <appId> <file>',
@@ -4943,6 +4974,108 @@ const commands = {
     ));
   },
 
+  // ===== 对话日志（读，不是跑）=====
+  //
+  // 为什么需要：以前只有 chat run（自己跑一次），看不到「别人/线上跑过什么」——
+  // 排查线上问题时只能去 Web 点「对话日志」，agent 完全够不着。
+  // 三个接口分工（FastGPT 4.17/4.18）：
+  //   POST /api/core/app/logs/list            → 应用下所有会话（不需要 chatId）
+  //   POST /api/core/chat/record/getRecords_v2 → 某个会话的消息（需要 chatId）
+  //   GET  /api/core/chat/record/getResData    → 单条 AI 回复的节点轨迹（chatId + dataId）
+  // 注意 body 传的是 appId（服务端 transformChatAuthTargetInput 只认 appId/skillId，
+  // 传 sourceId 会被丢掉并报 appUnExist）；分页走 query 的 pageSize/offset。
+
+  /** 应用对话日志列表：谁在什么时候跑了多少次、有没有报错、花了多少积分 */
+  async 'chat logs'(args, f) {
+    const appId = f.appId || args[0];
+    if (!appId) fail('用法: chat logs <appId> [--days 7] [--size 20] [--page 1] [--search 词] [--error] [--source api,online]');
+    const days = Number(f.days ?? 7);
+    const size = Math.min(Number(f.size ?? 20), 100);
+    const page = Math.max(Number(f.page ?? 1), 1);
+    const dateStart = f.from || new Date(Date.now() - days * 86400_000).toISOString();
+    const dateEnd = f.to || new Date().toISOString();
+
+    const body = {
+      appId, dateStart, dateEnd,
+      ...(f.search ? { chatSearch: String(f.search) } : {}),
+      ...(f.error ? { errorFilter: 'has_error' } : {}),
+      ...(f.feedback ? { feedbackType: f.feedback } : {}),
+      ...(f.source ? { sources: String(f.source).split(',').map(x => x.trim()).filter(Boolean) } : {}),
+    };
+    const r = await client.post(`/api/core/app/logs/list?pageSize=${size}&offset=${(page - 1) * size}`, body);
+    const list = (r.list || []).map(x => ({
+      chatId: x.chatId,
+      title: x.title,
+      source: x.source || x.sourceName,
+      messageCount: x.messageCount,
+      errorCount: x.errorCount,
+      totalPoints: x.totalPoints,
+      avgResponseTime: x.averageResponseTime,
+      createTime: x.createTime,
+      versionName: x.versionName,
+      member: x.sourceMember?.name || x.authMember?.name || null,
+      ...(x.userBadFeedbackCount ? { badFeedback: x.userBadFeedbackCount } : {}),
+    }));
+    out({
+      ok: true, appId, total: r.total, page, size, range: { dateStart, dateEnd }, list,
+      ...(list.length ? { next: `看某个会话的消息：fastgpt chat records ${appId} ${list[0].chatId}` } : { hint: '这段时间没有日志，可放宽 --days 或去掉筛选' }),
+    });
+  },
+
+  /** 某个会话的消息列表（用户问 + AI 回复） */
+  async 'chat records'(args, f) {
+    const appId = f.appId || args[0];
+    const chatId = f.chatId || f['chat-id'] || args[1];
+    if (!appId || !chatId) fail('用法: chat records <appId> <chatId> [--size 20] [--page 1]');
+    const size = Math.min(Number(f.size ?? 20), 100);
+    const page = Math.max(Number(f.page ?? 1), 1);
+    const r = await client.post(`/api/core/chat/record/getRecords_v2?pageSize=${size}&offset=${(page - 1) * size}`, { appId, chatId });
+    const textOf = v => {
+      if (Array.isArray(v)) return v.map(x => x?.text?.content).filter(Boolean).join('\n');
+      return typeof v === 'string' ? v : '';
+    };
+    const list = (r.list || []).map(x => ({
+      role: x.obj,                     // Human / AI
+      dataId: x.dataId,
+      time: x.time,
+      chars: textOf(x.value).length,
+      text: textOf(x.value).slice(0, Number(f.width ?? 200)),
+      ...(x.errorMsg ? { error: x.errorMsg } : {}),
+    }));
+    out({
+      ok: true, appId, chatId, total: r.total, page, size, list,
+      ...(list.some(x => x.role === 'AI' && x.dataId)
+        ? { next: `看某条回复的节点轨迹：fastgpt chat trace ${appId} ${chatId} ${(list.find(x => x.role === 'AI') || {}).dataId}` }
+        : {}),
+    });
+  },
+
+  /** 单条 AI 回复的节点级轨迹（这就是「工作流消息日志」） */
+  async 'chat trace'(args, f) {
+    const appId = f.appId || args[0];
+    const chatId = f.chatId || f['chat-id'] || args[1];
+    const dataId = f.dataId || f['data-id'] || args[2];
+    if (!appId || !chatId || !dataId) fail('用法: chat trace <appId> <chatId> <dataId> [--verbose]');
+    const res = await client.get(`/api/core/chat/record/getResData?appId=${appId}&chatId=${chatId}&dataId=${dataId}`);
+    const rows = (res || []).map(n => ({
+      nodeId: n.nodeId,
+      name: n.moduleName,
+      type: n.moduleType,
+      runningTime: n.runningTime,
+      ...(n.error ? { error: n.error } : {}),
+      ...(n.total !== undefined ? { total: n.total } : {}),
+      ...(Array.isArray(n.quoteList) ? { quotes: n.quoteList.length, sources: summarizeQuoteSources(n.quoteList) } : {}),
+      ...(f.verbose ? { response: n } : {}),
+    }));
+    const slowest = [...rows].filter(r => typeof r.runningTime === 'number').sort((a, b) => b.runningTime - a.runningTime)[0];
+    out({
+      ok: true, appId, chatId, dataId, nodeCount: rows.length,
+      totalRunningTime: rows.reduce((s, r) => s + (r.runningTime || 0), 0),
+      ...(slowest ? { slowest: { node: slowest.nodeId, name: slowest.name, runningTime: slowest.runningTime } } : {}),
+      nodes: rows,
+    });
+  },
+
   async 'apikey create'(args, f) {
     const key = await client.post('/api/support/openapi/create', { name: f.name || `cli-${Date.now()}` });
     // 写到当前账号的 HOME（~/.fastgpt 或 accounts/<name>），而不是当前工作目录。
@@ -4984,6 +5117,18 @@ const commands = {
       out({ usage: d.usage, about: d.about, flags: d.flags, output: d.output, examples: d.examples });
       return;
     }
+    // group：列出该组所有命令的 usage + about
+    const group = target.split(' ')[0];
+    const inGroup = Object.entries(COMMAND_DOC).filter(([k]) => k === group || k.startsWith(group + ' '));
+    if (inGroup.length) {
+      out({
+        group,
+        commands: inGroup.map(([k, d]) => ({ command: k, usage: d.usage, about: d.about })),
+        next: `看某一条的细节：fastgpt help ${inGroup[0][0]}`
+      });
+      return;
+    }
+
     // 意图关键词匹配：agent 常写 `fastgpt help 标签过滤` / `help 读线上工作流`
     if (target) {
       const kw = target.toLowerCase();
@@ -4999,17 +5144,6 @@ const commands = {
       }
     }
 
-    // group：列出该组所有命令的 usage + about
-    const group = target.split(' ')[0];
-    const inGroup = Object.entries(COMMAND_DOC).filter(([k]) => k === group || k.startsWith(group + ' '));
-    if (inGroup.length) {
-      out({
-        group,
-        commands: inGroup.map(([k, d]) => ({ command: k, usage: d.usage, about: d.about })),
-        next: `看某一条的细节：fastgpt help ${inGroup[0][0]}`
-      });
-      return;
-    }
 
     out({
       // ★ 意图路由放在最前：实测 agent 不会读完 help，但一定会读最前面几个字段。
@@ -5114,7 +5248,10 @@ const commands = {
         ],
         chat: [
           'run --appId -q "问题" [--file <公网URL,...>] [--detail]',
-          '  └ --file 只收公网链接（图片→image_url，其它→file_url）；OpenAPI 不支持直接上传文件'
+          '  └ --file 只收公网链接（图片→image_url，其它→file_url）；OpenAPI 不支持直接上传文件',
+          'logs <appId> [--days 7] [--size 20] [--search 词] [--error] [--source api,online]   应用对话日志列表',
+          'records <appId> <chatId> [--size 20]                                        某个会话的消息',
+          'trace <appId> <chatId> <dataId> [--verbose]                                 单条回复的节点轨迹（工作流消息日志）'
         ],
         apikey: ['create --name']
       },
