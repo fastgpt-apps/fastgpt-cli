@@ -37,9 +37,12 @@ test('静态断言：body 传 appId 而不是 sourceId（服务端只认 appId�
   const src = fs.readFileSync(bin, 'utf8');
   // 踩过的坑：传 sourceId 会被 transformChatAuthTargetInput 丢掉 → appUnExist。
   // 只看调用行，注释里可以提到 sourceId。
-  const callLine = src.split('\n').find(l => l.includes('getRecords_v2?pageSize='));
-  assert.ok(callLine, '没找到 getRecords_v2 调用行');
-  assert.ok(callLine.includes('{ appId, chatId }'), `body 必须是 { appId, chatId }，实际：${callLine.trim()}`);
+  const callLines = src.split('\n').filter(l => l.includes('getRecords_v2?pageSize='));
+  assert.ok(callLines.length >= 1, '没找到 getRecords_v2 调用行');
+  for (const line of callLines) {
+    assert.ok(/\{ appId, chatId\b/.test(line), `body 必须含 appId 与 chatId，实际：${line.trim()}`);
+    assert.ok(!/sourceId/.test(line), `body 不能传 sourceId（会被丢弃并报 appUnExist）：${line.trim()}`);
+  }
   // 分页在 query，不在 body（server 端 parsePaginationRequest 读 query）
   assert.ok(src.includes('/api/core/chat/record/getRecords_v2?pageSize='), '分页要走 query 的 pageSize');
   assert.ok(src.includes('/api/core/app/logs/list?pageSize='), '日志列表分页同样走 query');

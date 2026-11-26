@@ -27,6 +27,7 @@ import { modelCacheStatus, writeModelCache, readModelCache, clearModelCache, mod
 import { validateTagFilter, collectTagFilters, TAG_OPERATORS, FIELD_OPERATORS, TAG_TYPES, UI_TAG_TYPES } from '../lib/tag-filter.mjs';
 import { publishRequestBodies } from '../lib/app-publish.mjs';
 import { createProgress } from '../lib/progress.mjs';
+import { extractFailures, pickLogsToTrace } from '../lib/chat-log.mjs';
 
 const out = o => console.log(JSON.stringify(o, null, 2));
 
@@ -197,6 +198,9 @@ const COMMAND_DOC = {
       '--feedback good|bad|has_feedback': '按用户反馈筛选',
       '--size <n>': '每页条数（≤100，默认 20）',
       '--page <n>': '第几页',
+      '--trace': '自动对「有报错/被踩」的会话拉节点轨迹，归并失败节点（byNode 按次数排序）',
+      '--trace-limit <n>': '--trace 时最多处理几个会话（默认 5，每个会话 = 1 次 records + N 次 trace）',
+      '--quiet': '关闭 stderr 进度',
     },
     output: 'ok / total / range / list[{chatId,title,source,messageCount,errorCount,totalPoints,avgResponseTime,createTime,versionName,member}]',
     examples: ['fastgpt chat logs 6b05... --days 30 --error', 'fastgpt chat logs 6b05... --search 招标 --size 5'],
@@ -5002,6 +5006,7 @@ const commands = {
       ...(f.feedback ? { feedbackType: f.feedback } : {}),
       ...(f.source ? { sources: String(f.source).split(',').map(x => x.trim()).filter(Boolean) } : {}),
     };
+    const prog = createProgress('chat logs', { enabled: f.quiet ? false : undefined });
     const r = await client.post(`/api/core/app/logs/list?pageSize=${size}&offset=${(page - 1) * size}`, body);
     const list = (r.list || []).map(x => ({
       chatId: x.chatId,
@@ -5016,10 +5021,54 @@ const commands = {
       member: x.sourceMember?.name || x.authMember?.name || null,
       ...(x.userBadFeedbackCount ? { badFeedback: x.userBadFeedbackCount } : {}),
     }));
-    out({
+    const result = {
       ok: true, appId, total: r.total, page, size, range: { dateStart, dateEnd }, list,
       ...(list.length ? { next: `看某个会话的消息：fastgpt chat records ${appId} ${list[0].chatId}` } : { hint: '这段时间没有日志，可放宽 --days 或去掉筛选' }),
-    });
+    };
+
+    // --trace：自动拉「有报错 / 有点踩」的会话，把失败节点归并出来。
+    // 以前定位线上报错要 records + trace 手工走一遍，agent 不知道从哪条开始。
+    if (f.trace) {
+      const limit = Number(f['trace-limit'] ?? 5);
+      const targets = pickLogsToTrace(list, { limit });
+      const failures = [];
+      const byNodeMap = new Map();
+      let scanned = 0;
+      for (const t of targets) {
+        scanned++;
+        prog(`拉轨迹 ${scanned}/${targets.length}`, `${t.chatId}（err=${t.errorCount || 0}${t.badFeedback ? ` 踩=${t.badFeedback}` : ''}）`);
+        try {
+          const rec = await client.post('/api/core/chat/record/getRecords_v2?pageSize=50&offset=0', { appId, chatId: t.chatId });
+          const resDataById = {};
+          for (const it of rec.list || []) {
+            if (it.obj !== 'AI' || !it.dataId) continue;
+            try {
+              resDataById[it.dataId] = await client.get(`/api/core/chat/record/getResData?appId=${appId}&chatId=${t.chatId}&dataId=${it.dataId}`);
+            } catch { resDataById[it.dataId] = []; }
+          }
+          const got = extractFailures({ records: rec.list || [], resDataById });
+          for (const f2 of got.failures) failures.push({ chatId: t.chatId, title: t.title, ...f2 });
+          for (const n of got.byNode) {
+            const cur = byNodeMap.get(n.nodeId) || { ...n, count: 0 };
+            cur.count += n.count;
+            byNodeMap.set(n.nodeId, cur);
+          }
+        } catch (e) {
+          failures.push({ chatId: t.chatId, title: t.title, error: `拉轨迹失败：${e.message}` });
+        }
+      }
+      result.trace = {
+        scanned: targets.length,
+        candidates: list.filter(x => (x.errorCount || 0) > 0 || (x.badFeedback || 0) > 0).length,
+        failures,
+        byNode: [...byNodeMap.values()].sort((a, b) => b.count - a.count),
+        ...(targets.length === 0
+          ? { hint: '这段时间没有报错/被踩的会话（--trace 只自动挑这两类）；要看某个具体会话：fastgpt chat trace <appId> <chatId> <dataId>' }
+          : {}),
+      };
+    }
+
+    out(result);
   },
 
   /** 某个会话的消息列表（用户问 + AI 回复） */
