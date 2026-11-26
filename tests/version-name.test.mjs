@@ -63,3 +63,16 @@ test('坐标/UI 字段变化不算改动', () => {
   const b = { nodeId: 'n', flowNodeType: 'answerNode', inputs: [{ key: 'text', value: 'hi', x: 999, y: 999, selectedType: 'textarea' }] };
   assert.equal(summarizeWorkflowChange(wf([a]), wf([b])).summary, '内容微调');
 });
+
+test('-m 像 git commit -m：优先于自动摘要（静态断言）', async () => {
+  const fs = await import('node:fs');
+  const path = await import('node:path');
+  const { fileURLToPath } = await import('node:url');
+  const root = path.resolve(path.dirname(fileURLToPath(import.meta.url)), '..');
+  const bin = fs.readFileSync(path.join(root, 'bin', 'fastgpt.mjs'), 'utf8');
+  // update 与 build 都要认 -m
+  assert.match(bin, /let versionName = f\.m \|\| f\.message \|\| f\.name \|\| f\.versionName;/, 'update 要优先用 -m');
+  assert.match(bin, /wf\.raw\.versionName \|\| f\.m \|\| f\.message \|\| f\.versionName/, 'build 也要认 -m');
+  // 自动摘要路径要提示怎么写 -m
+  assert.match(bin, /想自定义版本名：fastgpt wf update/, '没写 -m 时要提示可以怎么写');
+});

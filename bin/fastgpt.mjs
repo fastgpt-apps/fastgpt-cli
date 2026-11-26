@@ -154,7 +154,8 @@ const COMMAND_DOC = {
       '--dry-run': '同 wf check（保留兼容）；新写法直接用 fastgpt wf check <file>',
       '--no-inline-consts': '关闭 canEdit 常量自动内联',
       '--appId <id>': '文件里没有 appId 时用它（优先于同名复用）',
-      '--new': '没有 appId 时强制新建应用（默认会先找同名应用复用，避免重复堆积）',
+      '-m <描述>': '版本名（像 git commit -m），不写则用自动摘要',
+      '--new': '同名应用已存在时强制新建（默认会拦下并提示用 wf update）',
       '--no-model-check': '跳过 modelId 存在性校验（只校验 24 位格式，跨实例迁移时可能要用）',
       '--refresh-model': '忽略 modelId 缓存，实时重扫本实例（登录时已自动预热）',
       '--quiet': '关闭 stderr 阶段进度（默认每阶段一行，agent 据此判断「在跑」还是「卡死」）'
@@ -173,10 +174,11 @@ const COMMAND_DOC = {
     examples: ['fastgpt context --brief', 'fastgpt context --node datasetSearch'],
   },
   'wf update': {
-    usage: 'fastgpt wf update <appId> <file> [--name <版本名>] [--refresh-model] [--no-model-check]',
-    about: '更新已有应用：写草稿 + 发布新版本。版本名自动写成「改了什么」的中文摘要（如「加 2 参数 · 改 3 处 11-26 15:40」）。绝不新建 —— 新建用 wf build。',
+    usage: 'fastgpt wf update <appId> <file> [-m "改了什么"] [--refresh-model] [--no-model-check]',
+    about: '更新已有应用：写草稿 + 发布新版本。版本名用 -m 写（像 git commit -m），没写则自动生成中文摘要。绝不新建 —— 新建用 wf build。',
     flags: {
-      '--name <版本名>': '手动指定版本名（默认自动对比线上生成中文摘要）',
+      '-m <描述>': '版本名，像 git commit -m：一句话说明改了什么（会给版本历史当标题）',
+      '--name <版本名>': '同 -m（兼容写法）',
       '--refresh-model': '忽略 modelId 缓存，实时重扫',
       '--no-model-check': '跳过 modelId 存在性校验',
       '--quiet': '关闭 stderr 阶段进度',
@@ -2712,7 +2714,11 @@ const commands = {
 
     const published = wf.raw.publish !== false;
     prog('提交工作流', `${nodes.length} 节点 → ${appId}${published ? '（草稿+发布）' : '（仅草稿）'}`);
-    const deployed = await deployWorkflow({ appId, nodes, edges, chatConfig, versionName: wf.raw.versionName || f.versionName, publish: published });
+    const deployed = await deployWorkflow({
+      appId, nodes, edges, chatConfig,
+      versionName: wf.raw.versionName || f.m || f.message || f.versionName,
+      publish: published,
+    });
     prog('提交完成，回读校验通过',
       `轮询 ${deployed.readback?.attempts ?? '?'} 次 / ${deployed.readback?.ms ?? '?'}ms`);
 
@@ -2870,7 +2876,8 @@ const commands = {
 
     // 版本名要说明「改了什么」，不能只有时间戳 —— 版本历史里翻不出来。
     // 对比线上现状与即将提交的内容，生成中文摘要；--name 可覆盖。
-    let versionName = f.name || f.versionName;
+    // 像 git commit -m 那样：人写的一句话优先，没写才用自动摘要
+    let versionName = f.m || f.message || f.name || f.versionName;
     if (!versionName) {
       try {
         const cur = await client.get(`/api/core/app/detail?appId=${appId}`);
@@ -2882,7 +2889,10 @@ const commands = {
         const d = new Date();
         const p2 = n => String(n).padStart(2, '0');
         versionName = `${summary} ${p2(d.getMonth() + 1)}-${p2(d.getDate())} ${p2(d.getHours())}:${p2(d.getMinutes())}`;
-        if (details.length) process.stderr.write(`· 本次改动：${details.slice(0, 8).join(' / ')}${details.length > 8 ? ' …' : ''}\n`);
+        if (details.length) {
+          process.stderr.write(`· 本次改动：${details.slice(0, 8).join(' / ')}${details.length > 8 ? ' …' : ''}\n`);
+          process.stderr.write(`  想自定义版本名：fastgpt wf update ${appId} <file> -m "一句话说明改了什么"\n`);
+        }
       } catch { /* 拿不到现状就用默认时间戳命名 */ }
     }
 
