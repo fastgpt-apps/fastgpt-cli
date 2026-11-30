@@ -89,3 +89,17 @@ test('start 每个出口都带 intents 和「不要读源码」红线', () => {
   assert.match(d.rule.rule, /不要读 CLI 源码/);
   assert.match(d.rule.instead, /help|schema/);
 });
+
+test('源码头部都带「给 agent 的提示」（agent 读源码时也能看到该用哪个命令）', () => {
+  const files = ['bin/fastgpt.mjs', ...fs.readdirSync(path.join(root, 'lib'))
+    .filter(f => f.endsWith('.mjs')).map(f => path.join('lib', f))];
+  const missing = files.filter(f => !fs.readFileSync(path.join(root, f), 'utf8').includes('给 AI agent 的提示'));
+  assert.deepEqual(missing, [], `这些文件缺提示（跑 node tools/inject-agent-notice.mjs）：${missing.join(', ')}`);
+});
+
+test('注入脚本幂等（重复跑不会重复插入）', () => {
+  const out = execFileSync(process.execPath, [path.join(root, 'tools', 'inject-agent-notice.mjs')], { encoding: 'utf8', cwd: root });
+  const r = JSON.parse(out);
+  assert.equal(r.added, 0, '不该再新增');
+  assert.equal(r.skipped, r.total);
+});
