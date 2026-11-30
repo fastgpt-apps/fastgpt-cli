@@ -163,6 +163,13 @@ const COMMAND_DOC = {
     output: 'ok / appId / nodes / edges / publish / warnings',
     examples: ['fastgpt wf build fixed.json', 'fastgpt wf check fixed.json   # 只校验不落库']
   },
+  'apikey show': {
+    usage: 'fastgpt apikey show',
+    about: '查看当前 apikey：路径 / 来源（account|env|legacy-cwd）/ 账号 / 实例 / 文件权限。key 缺失或用错实例时症状是「200+空回答」，先用它自证。',
+    flags: {},
+    output: 'ok / account / base / keyPath / exists / source / prefix',
+    examples: ['fastgpt apikey show', 'fastgpt --account int apikey show'],
+  },
   'context': {
     usage: 'fastgpt context [--brief] [--node <ctor>] ',
     about: '只回答 schema 回答不了的那件事：这个实例支持哪些节点、哪些没有构造器（只能 node.raw 手拼）。字段细节用 schema，自动修复由 build 做。',
@@ -476,10 +483,15 @@ const readApiKey = (explicitKey, explicitFile) => {
   if (process.env.FASTGPT_APP_KEY) return { key: process.env.FASTGPT_APP_KEY, source: 'env' };
   const homeKey = explicitFile || apiKeyPath();
   if (fs.existsSync(homeKey)) return { key: fs.readFileSync(homeKey, 'utf8').trim(), source: 'account', path: homeKey };
-  // 向后兼容：旧版写到当前目录 .fastgpt/apikey 的
-  const legacy = '.fastgpt/apikey';
-  if (fs.existsSync(legacy)) return { key: fs.readFileSync(legacy, 'utf8').trim(), source: 'legacy-cwd', path: legacy };
-  return { key: null };
+  // 向后兼容：旧版写到当前目录 .fastgpt/apikey 的。
+  // ★ 但只在「没有账号绑定」时兜底 —— 有账号时，cwd 里那个 key 属于哪个实例
+  //   完全无从判断，拿它打别的实例会得到「HTTP 200 + 空回答」，
+  //   比直接报「缺 key」难查得多（真实事故：--account int 用了 cloud 的旧 key）。
+  if (!ACCOUNT.name) {
+    const legacy = '.fastgpt/apikey';
+    if (fs.existsSync(legacy)) return { key: fs.readFileSync(legacy, 'utf8').trim(), source: 'legacy-cwd', path: legacy };
+  }
+  return { key: null, ...(ACCOUNT.name ? { reason: `账号 ${ACCOUNT.name} 没有 apikey（${homeKey}）` } : {}) };
 };
 
 
@@ -1911,6 +1923,20 @@ const commands = {
       add('商业版 API', proOk, proDetail, proFix);
     } else {
       add('商业版 API', false, '跳过（未登录）', 'fastgpt init');
+    }
+
+    // 3.5) API Key —— chat run / wf check-run / wf verify 的运行时验证全靠它。
+    //      缺失或用了别的实例的 key，症状是「HTTP 200 + 空回答」，很难反推。
+    {
+      const k = readApiKey();
+      const srcLabel = { account: '账号目录', env: '环境变量 FASTGPT_APP_KEY', flag: '命令行 --key', 'legacy-cwd': '当前目录 .fastgpt/apikey（旧机制）' }[k.source] || '未知';
+      add('API Key', !!k.key,
+        k.key
+          ? `${srcLabel}：${(k.path || apiKeyPath()).replace(process.env.HOME || '', '~')}`
+          : `缺失（${apiKeyPath().replace(process.env.HOME || '', '~')}）`,
+        k.key
+          ? (k.source === 'legacy-cwd' ? '旧机制：建议改到账号目录（fastgpt apikey create），否则换实例会静默用错 key' : null)
+          : 'fastgpt apikey create --name cli');
     }
 
     // 4. 模型可用性（能否拿到 modelId）
@@ -5102,7 +5128,12 @@ const commands = {
       : q;
 
     const keyInfo = readApiKey(f.key);
-    if (!keyInfo.key) fail(`没有 API Key（${apiKeyPath()}）。先 fastgpt apikey create`, { subtype: 'not_configured' });
+    if (!keyInfo.key) {
+      failCli('apikey_missing', {
+        message: `没有 API Key（${apiKeyPath()}）`,
+        details: { path: apiKeyPath(), account: ACCOUNT.name || '(默认)', reason: keyInfo.reason },
+      });
+    }
     const key = keyInfo.key;
     const res = await fetch(`${client.base}/api/v1/chat/completions`, {
       method: 'POST',
@@ -5370,6 +5401,31 @@ const commands = {
     });
   },
 
+  /**
+   * 查看当前 apikey：从哪读的、属于哪个账号/实例、文件权限。
+   * 为什么需要：apikey 缺失/用错实例时，症状是「HTTP 200 + 空回答」，
+   * 错误提示根本指不到 key 上。有这条命令就能一眼自证。
+   */
+  async 'apikey show'() {
+    const info = readApiKey();
+    const p = info.path || apiKeyPath();
+    let mode = null;
+    try { mode = (fs.statSync(p).mode & 0o777).toString(8); } catch { /* 文件不存在 */ }
+    out({
+      ok: !!info.key,
+      account: ACCOUNT.name || '(默认目录)',
+      base: getBase() || null,
+      keyPath: p,
+      exists: fs.existsSync(p),
+      source: info.source || 'none',       // account | flag | env | legacy-cwd
+      ...(info.key
+        ? { prefix: `${info.key.slice(0, 12)}…`, length: info.key.length, mode }
+        : { hint: `当前账号没有 apikey：fastgpt apikey create --name cli（会写到 ${p}）` }),
+      ...(info.source === 'legacy-cwd' ? { warn: '用的是当前目录下的旧 key，它属于哪个实例无从判断 —— 建议改成账号目录里的 key' } : {}),
+      ...(info.source === 'env' ? { note: '来自环境变量 FASTGPT_APP_KEY，优先级高于账号目录' } : {}),
+    });
+  },
+
   async 'apikey create'(args, f) {
     const key = await client.post('/api/support/openapi/create', { name: f.name || `cli-${Date.now()}` });
     // 写到当前账号的 HOME（~/.fastgpt 或 accounts/<name>），而不是当前工作目录。
@@ -5549,7 +5605,7 @@ const commands = {
           'records <appId> <chatId> [--size 20]                                        某个会话的消息',
           'trace <appId> <chatId> <dataId> [--verbose]                                 单条回复的节点轨迹（工作流消息日志）'
         ],
-        apikey: ['create --name']
+        apikey: ['create --name', 'show  看当前用的是哪个 key、从哪读的、属于哪个账号']
       },
       notes: [
         '任何命令加 --help 看 flags / 输出判据 / 示例：fastgpt wf build --help',
@@ -5600,8 +5656,11 @@ const consumed = key.split(' ').length;
 // 之前被分发层的 not_configured 提前拦掉，等于第一个入口直接报错。
 // context 要离线可用：它的主体是本地构造器清单（离线可得），
 // 未配置地址时也应能回答「这个 CLI 能生成哪些节点」。
+// apikey show 只读本地文件，不需要登录 —— 恰恰是「还没登录/没 key」时要用的自证命令。
+const offlineLocal = pos[0] === 'apikey' && pos[1] === 'show';
 const authGroup = pos[0] === 'auth' || pos[0] === 'account' || pos[0] === 'help' || pos[0] === 'start'
-  || pos[0] === 'context' || pos[0] === 'init' || pos[0] === 'doctor' || pos[0] === 'info' || !pos[0];
+  || pos[0] === 'context' || pos[0] === 'init' || pos[0] === 'doctor' || pos[0] === 'info'
+  || offlineLocal || !pos[0];
 // 只有 lint 是离线的（纯语法检查）。dry-run 必须登录，因为它要验证真实 ID。
 const offlineCmds = new Set(['wf lint', 'wf validate']);
 const isOffline = offlineCmds.has(key);
