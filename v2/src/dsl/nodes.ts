@@ -1,0 +1,885 @@
+/**
+ * 36 节点统一注册表（Single Source of Truth）。
+ *
+ * 架构升级：
+ * 1. 构造器、必填字段、引用字段、输出清单、示例合二为一 → `fastgpt schema` 100% 覆盖 36/36 节点
+ * 2. 仅对节点声明的 `refFields` 展开 "nodeId:outputKey" 简写 → 彻底修复 v1 冒号正则误伤模型名(qwen2:7b)的 Bug
+ * 3. 与 DslVersionStore 联动 → 根据当前账号活跃快照标注节点在目标实例版本中的支持情况
+ */
+import type { DslSnapshot } from '../infra/dsl-store.ts';
+import { cliError, suggestClosest } from '../core/errors.ts';
+
+export type NodeCategory =
+  | 'entry'
+  | 'ai'
+  | 'dataset'
+  | 'logic'
+  | 'code'
+  | 'tool'
+  | 'interactive'
+  | 'container'
+  | 'utility';
+
+export interface FlowNodeIO {
+  key: string;
+  label?: string;
+  valueType: string;
+  renderTypeList?: string[];
+  selectedType?: string;
+  required?: boolean;
+  value?: unknown;
+  canEdit?: boolean;
+  toolDescription?: string;
+  type?: string;
+  [k: string]: unknown;
+}
+
+export interface FlowNode {
+  nodeId: string;
+  name: string;
+  flowNodeType: string;
+  position: { x: number; y: number };
+  inputs: FlowNodeIO[];
+  outputs: FlowNodeIO[];
+  [k: string]: unknown;
+}
+
+export interface FlowEdge {
+  source: string;
+  target: string;
+  sourceHandle: string;
+  targetHandle: string;
+}
+
+export interface NodeSpec {
+  type: string;
+  flowNodeType: string;
+  category: NodeCategory;
+  summary: string;
+  requiredFields: string[];
+  optionalFields: Record<string, string>;
+  /** 明确声明哪些字段接受 "nodeId:outputKey" 引用简写，绝不误伤 model / name / url */
+  refFields: string[];
+  outputs: string[];
+  example: Record<string, unknown>;
+  build: (id: string, opts: Record<string, unknown>) => FlowNode;
+}
+
+/** 生成标准 VARP 变量引用：{{$nodeId.outputKey$}} */
+export function VARP(nodeId: string, outputKey: string): string {
+  return `{{$${nodeId}.${outputKey}$}}`;
+}
+
+/** 规范化单路引用：["n_start","userChatInput"] 或 "n_start:userChatInput" */
+export function normalizeRef(v: unknown): [string, string] | unknown {
+  if (Array.isArray(v) && v.length === 2) return v;
+  if (typeof v === 'string' && /^[\w-]+:[\w-]+$/.test(v)) {
+    const [n, o] = v.split(':');
+    return [n!, o!];
+  }
+  return v;
+}
+
+/** 自动生成合法 handle 的连线构造器 */
+export function edge(source: string, target: string, sourceHandleSuffix?: string): FlowEdge {
+  const sourceHandle = sourceHandleSuffix
+    ? `${source}-source-${sourceHandleSuffix}`
+    : `${source}-source-right`;
+  const targetHandle = `${target}-target-left`;
+  return { source, target, sourceHandle, targetHandle };
+}
+
+function refInput(key: string, label: string, valueType: string, val: unknown, required = true): FlowNodeIO {
+  const norm = normalizeRef(val);
+  const isRef = Array.isArray(norm) && norm.length === 2;
+  return {
+    key,
+    label,
+    valueType,
+    renderTypeList: isRef ? ['reference', 'input'] : ['input', 'reference'],
+    selectedType: isRef ? 'reference' : 'input',
+    required,
+    value: norm ?? '',
+  };
+}
+
+function baseNode(
+  id: string,
+  flowNodeType: string,
+  defaultName: string,
+  opts: Record<string, unknown>,
+  inputs: FlowNodeIO[],
+  outputs: FlowNodeIO[],
+  extra: Record<string, unknown> = {},
+): FlowNode {
+  return {
+    nodeId: id,
+    name: (opts.name as string) || defaultName,
+    flowNodeType,
+    position: (opts.position as { x: number; y: number }) || { x: 0, y: 0 },
+    inputs,
+    outputs,
+    ...extra,
+  };
+}
+
+const NODE_REGISTRY = new Map<string, NodeSpec>();
+
+function defineNode(spec: NodeSpec): NodeSpec {
+  NODE_REGISTRY.set(spec.type, spec);
+  return spec;
+}
+
+// ---------- 1. 入口与全局 ----------
+defineNode({
+  type: 'start',
+  flowNodeType: 'workflowStart',
+  category: 'entry',
+  summary: '工作流起始节点（接收用户提问与可选文件列表）',
+  requiredFields: [],
+  optionalFields: { withFiles: 'boolean（开启后增加 userFiles 输出）', name: 'string' },
+  refFields: [],
+  outputs: ['userChatInput', 'userFiles?'],
+  example: { id: 'n_start', type: 'start', withFiles: false },
+  build: (id, o) =>
+    baseNode(
+      id,
+      'workflowStart',
+      '流程开始',
+      o,
+      [],
+      [
+        { key: 'userChatInput', label: '用户问题', valueType: 'string', type: 'static' },
+        ...(o.withFiles ? [{ key: 'userFiles', label: '用户文件', valueType: 'arrayString', type: 'static' }] : []),
+      ],
+    ),
+});
+
+defineNode({
+  type: 'pluginInput',
+  flowNodeType: 'pluginInput',
+  category: 'entry',
+  summary: '插件/工具入口节点，定义入参列表',
+  requiredFields: [],
+  optionalFields: { params: 'Array<{key,valueType?,required?,desc?}>' },
+  refFields: [],
+  outputs: ['<param.key>'],
+  example: { id: 'n_in', type: 'pluginInput', params: [{ key: 'query', valueType: 'string', required: true }] },
+  build: (id, o) => {
+    const params = Array.isArray(o.params) ? (o.params as Array<Record<string, unknown>>) : [];
+    const outputs: FlowNodeIO[] = params.map((p) => ({
+      id: String(p.key),
+      key: String(p.key),
+      label: String(p.label || p.key),
+      valueType: String(p.valueType || 'string'),
+      required: p.required !== false,
+      description: String(p.desc || ''),
+    }));
+    return baseNode(id, 'pluginInput', '插件输入', o, [], outputs);
+  },
+});
+
+defineNode({
+  type: 'pluginOutput',
+  flowNodeType: 'pluginOutput',
+  category: 'entry',
+  summary: '插件/工具出口节点，将上游输出映射为插件返回值',
+  requiredFields: ['from'],
+  optionalFields: { outputs: 'Array<{key,from,valueType?}>' },
+  refFields: ['from'],
+  outputs: [],
+  example: { id: 'n_out', type: 'pluginOutput', from: 'n_code:result' },
+  build: (id, o) => {
+    const outs = Array.isArray(o.outputs) ? (o.outputs as Array<Record<string, unknown>>) : null;
+    if (!outs && !o.from) throw cliError('bad_usage', { message: 'pluginOutput 需要 from 或 outputs' });
+    const inputs: FlowNodeIO[] = outs
+      ? outs.map((item) => refInput(String(item.key), String(item.label || item.key), String(item.valueType || 'string'), item.from))
+      : [refInput('result', '结果', 'string', o.from)];
+    return baseNode(id, 'pluginOutput', '插件输出', o, inputs, []);
+  },
+});
+
+defineNode({
+  type: 'globalVariable',
+  flowNodeType: 'globalVariable',
+  category: 'entry',
+  summary: '全局变量声明节点',
+  requiredFields: [],
+  optionalFields: { variables: 'Array<{key,valueType?,defaultValue?}>' },
+  refFields: [],
+  outputs: ['<var.key>'],
+  example: { id: 'n_vars', type: 'globalVariable', variables: [] },
+  build: (id, o) => baseNode(id, 'globalVariable', '全局变量', o, [], []),
+});
+
+// ---------- 2. AI 推理与抽取 ----------
+defineNode({
+  type: 'chat',
+  flowNodeType: 'chatNode',
+  category: 'ai',
+  summary: 'LLM AI 对话节点（不自动写 maxToken/temperature 避免服务端模型不兼容）',
+  requiredFields: ['modelId'],
+  optionalFields: { systemPrompt: 'string', userChatInput: 'ref|string', quoteQA: 'ref', history: 'number', isResponseAnswerText: 'boolean' },
+  refFields: ['userChatInput', 'quoteQA'],
+  outputs: ['answerText', 'history'],
+  example: { id: 'n_chat', type: 'chat', modelId: '<24位ObjectId>', systemPrompt: '你是专业助手', userChatInput: 'n_start:userChatInput' },
+  build: (id, o) =>
+    baseNode(
+      id,
+      'chatNode',
+      'AI 对话',
+      o,
+      [
+        { key: 'modelId', label: 'AI 模型', valueType: 'string', renderTypeList: ['selectLLMModel'], value: o.modelId ?? '' },
+        { key: 'systemPrompt', label: '系统提示词', valueType: 'string', renderTypeList: ['textarea'], value: o.systemPrompt ?? '' },
+        { key: 'history', label: '聊天记录', valueType: 'chatHistory', renderTypeList: ['numberInput', 'reference'], value: o.history ?? 6 },
+        refInput('userChatInput', '用户问题', 'string', o.userChatInput ?? ['n_start', 'userChatInput']),
+        ...(o.quoteQA ? [refInput('quoteQA', '引用内容', 'datasetQuote', o.quoteQA, false)] : []),
+        { key: 'isResponseAnswerText', label: '返回AI内容', valueType: 'boolean', renderTypeList: ['hidden'], value: o.isResponseAnswerText ?? true },
+      ],
+      [
+        { key: 'answerText', label: 'AI 回复', valueType: 'string', type: 'static' },
+        { key: 'history', label: '新的上下文', valueType: 'chatHistory', type: 'static' },
+      ],
+    ),
+});
+
+defineNode({
+  type: 'agent',
+  flowNodeType: 'agent',
+  category: 'ai',
+  summary: '新一代 Agent 节点（自主规划与工具调度）',
+  requiredFields: ['modelId'],
+  optionalFields: { systemPrompt: 'string', userChatInput: 'ref|string', tools: 'string[]' },
+  refFields: ['userChatInput'],
+  outputs: ['answerText'],
+  example: { id: 'n_agent', type: 'agent', modelId: '<24位ObjectId>', userChatInput: 'n_start:userChatInput' },
+  build: (id, o) =>
+    baseNode(
+      id,
+      'agent',
+      'AI Agent',
+      o,
+      [
+        { key: 'modelId', label: 'AI 模型', valueType: 'string', renderTypeList: ['selectLLMModel'], value: o.modelId ?? '' },
+        { key: 'systemPrompt', label: '系统提示词', valueType: 'string', renderTypeList: ['textarea'], value: o.systemPrompt ?? '' },
+        refInput('userChatInput', '用户问题', 'string', o.userChatInput ?? ['n_start', 'userChatInput']),
+      ],
+      [{ key: 'answerText', label: 'AI 回复', valueType: 'string', type: 'static' }],
+    ),
+});
+
+defineNode({
+  type: 'classify',
+  flowNodeType: 'classifyQuestion',
+  category: 'ai',
+  summary: '问题分类节点（按语义路由到不同分支 handle）',
+  requiredFields: ['modelId', 'branches'],
+  optionalFields: { userChatInput: 'ref|string', systemPrompt: 'string' },
+  refFields: ['userChatInput'],
+  outputs: ['cqResult'],
+  example: { id: 'n_cls', type: 'classify', modelId: '<24位ObjectId>', branches: [{ key: 'a', value: '咨询' }, { key: 'b', value: '投诉' }] },
+  build: (id, o) => {
+    const branches = Array.isArray(o.branches) ? (o.branches as Array<{ key: string; value: string }>) : [];
+    if (branches.length === 0) throw cliError('bad_usage', { message: 'classify 至少需要一个分支' });
+    return baseNode(
+      id,
+      'classifyQuestion',
+      '问题分类',
+      o,
+      [
+        { key: 'modelId', label: '分类模型', valueType: 'string', renderTypeList: ['selectLLMModel'], value: o.modelId ?? '' },
+        refInput('userChatInput', '用户问题', 'string', o.userChatInput ?? ['n_start', 'userChatInput']),
+        { key: 'agents', label: '分类列表', valueType: 'any', renderTypeList: ['custom'], value: branches },
+      ],
+      [{ key: 'cqResult', label: '分类结果', valueType: 'string', type: 'static' }],
+    );
+  },
+});
+
+defineNode({
+  type: 'contentExtract',
+  flowNodeType: 'contentExtract',
+  category: 'ai',
+  summary: '文本内容结构化抽取节点',
+  requiredFields: ['modelId', 'text', 'fields'],
+  optionalFields: { description: 'string' },
+  refFields: ['text'],
+  outputs: ['success', 'fields', '<extractField.key>'],
+  example: { id: 'n_ext', type: 'contentExtract', modelId: '<24位ObjectId>', text: 'n_start:userChatInput', fields: [{ key: 'amount', desc: '金额' }] },
+  build: (id, o) => {
+    if (!o.text) throw cliError('bad_usage', { message: 'contentExtract 需要 text 引用' });
+    const fields = Array.isArray(o.fields) ? (o.fields as Array<{ key: string; desc?: string }>) : [];
+    return baseNode(
+      id,
+      'contentExtract',
+      '文本内容提取',
+      o,
+      [
+        { key: 'modelId', label: '提取模型', valueType: 'string', renderTypeList: ['selectLLMModel'], value: o.modelId ?? '' },
+        refInput('content', '需要提取的文本', 'string', o.text),
+        { key: 'extractKeys', label: '目标字段', valueType: 'any', renderTypeList: ['custom'], value: fields },
+      ],
+      [
+        { key: 'success', label: '完全提取', valueType: 'boolean', type: 'static' },
+        { key: 'fields', label: '完整提取结果', valueType: 'string', type: 'static' },
+        ...fields.map((f) => ({ key: f.key, label: f.desc || f.key, valueType: 'string', type: 'dynamic' })),
+      ],
+    );
+  },
+});
+
+defineNode({
+  type: 'answer',
+  flowNodeType: 'answerNode',
+  category: 'ai',
+  summary: '指定回复节点（直接向用户输出文本或上游引用）',
+  requiredFields: ['text'],
+  optionalFields: { content: 'ref|string（兼容别名）', from: 'ref（兼容别名）' },
+  refFields: ['text', 'content', 'from'],
+  outputs: [],
+  example: { id: 'n_ans', type: 'answer', text: 'n_chat:answerText' },
+  build: (id, o) => baseNode(id, 'answerNode', '指定回复', o, [refInput('text', '回复内容', 'string', o.text ?? o.content ?? o.from ?? '')], []),
+});
+
+// ---------- 3. 知识库与文件 ----------
+defineNode({
+  type: 'datasetSearch',
+  flowNodeType: 'datasetSearchNode',
+  category: 'dataset',
+  summary: '知识库检索节点（支持相似度/limit/商业版 tagFilter）',
+  requiredFields: ['datasets'],
+  optionalFields: { query: 'ref|string', similarity: 'number(0~1)', limit: 'number', tagFilter: 'object' },
+  refFields: ['query'],
+  outputs: ['quoteQA'],
+  example: { id: 'n_kb', type: 'datasetSearch', datasets: ['<kbId>'], query: 'n_start:userChatInput', similarity: 0.4, limit: 1500 },
+  build: (id, o) => {
+    const ds = Array.isArray(o.datasets) ? o.datasets : [];
+    if (ds.length === 0) throw cliError('bad_usage', { message: 'datasetSearch 需要至少一个知识库' });
+    const formatted = ds.map((x) => {
+      if (typeof x === 'string') {
+        const [datasetId, nm] = x.split(':');
+        return { datasetId, name: nm || datasetId };
+      }
+      return x;
+    });
+    return baseNode(
+      id,
+      'datasetSearchNode',
+      '知识库搜索',
+      o,
+      [
+        { key: 'datasets', label: '关联的知识库', valueType: 'selectDataset', renderTypeList: ['selectDataset'], value: formatted },
+        { key: 'similarity', label: '最低相关性', valueType: 'number', renderTypeList: ['hidden'], value: o.similarity ?? 0.4 },
+        { key: 'limit', label: '引用上限', valueType: 'number', renderTypeList: ['hidden'], value: o.limit ?? 1500 },
+        refInput('userChatInput', '用户问题', 'string', o.query ?? ['n_start', 'userChatInput']),
+        ...(o.tagFilter ? [{ key: 'collectionFilterMatch', label: '标签过滤', valueType: 'any', renderTypeList: ['hidden'], value: o.tagFilter }] : []),
+      ],
+      [{ key: 'quoteQA', label: '知识库引用', valueType: 'datasetQuote', type: 'static' }],
+    );
+  },
+});
+
+defineNode({
+  type: 'datasetConcat',
+  flowNodeType: 'datasetConcatNode',
+  category: 'dataset',
+  summary: '合并多路知识库检索结果',
+  requiredFields: ['quotes'],
+  optionalFields: { limit: 'number' },
+  refFields: [],
+  outputs: ['quoteQA'],
+  example: { id: 'n_concat', type: 'datasetConcat', quotes: ['n_kb1:quoteQA', 'n_kb2:quoteQA'] },
+  build: (id, o) => {
+    const quotes = Array.isArray(o.quotes) ? o.quotes : [];
+    if (quotes.length === 0) throw cliError('bad_usage', { message: 'datasetConcat 需要至少一路 quoteQA 引用' });
+    return baseNode(
+      id,
+      'datasetConcatNode',
+      '知识库搜索引用合并',
+      o,
+      quotes.map((q, idx) => refInput(`quote_${idx}`, `引用${idx + 1}`, 'datasetQuote', q)),
+      [{ key: 'quoteQA', label: '合并后的引用', valueType: 'datasetQuote', type: 'static' }],
+    );
+  },
+});
+
+defineNode({
+  type: 'readFiles',
+  flowNodeType: 'readFiles',
+  category: 'dataset',
+  summary: '文档解析节点（读取用户上传的 PDF/Word/Excel 文本）',
+  requiredFields: ['files'],
+  optionalFields: {},
+  refFields: ['files'],
+  outputs: ['text'],
+  example: { id: 'n_rf', type: 'readFiles', files: 'n_start:userFiles' },
+  build: (id, o) => {
+    if (!o.files) throw cliError('bad_usage', { message: 'readFiles 需要 files 引用，如 "n_start:userFiles"' });
+    return baseNode(
+      id,
+      'readFiles',
+      '文档解析',
+      o,
+      [refInput('fileUrlList', '文档链接', 'arrayString', o.files)],
+      [{ key: 'text', label: '文档内容', valueType: 'string', type: 'static' }],
+    );
+  },
+});
+
+// ---------- 4. 逻辑与数据处理 ----------
+defineNode({
+  type: 'ifElse',
+  flowNodeType: 'ifElseNode',
+  category: 'logic',
+  summary: '条件判断分支节点（IF / ELSE IF / ELSE）',
+  requiredFields: ['branches'],
+  optionalFields: {},
+  refFields: [],
+  outputs: ['ifElseResult'],
+  example: { id: 'n_if', type: 'ifElse', branches: [{ key: 'IF', condition: 'AND', list: [] }] },
+  build: (id, o) =>
+    baseNode(
+      id,
+      'ifElseNode',
+      '判断器',
+      o,
+      [{ key: 'ifElseList', label: '条件列表', valueType: 'any', renderTypeList: ['hidden'], value: o.branches ?? [] }],
+      [{ key: 'ifElseResult', label: '判断结果', valueType: 'string', type: 'static' }],
+    ),
+});
+
+defineNode({
+  type: 'textConcat',
+  flowNodeType: 'textEditor',
+  category: 'logic',
+  summary: '文本加工/模板拼接节点',
+  requiredFields: ['text'],
+  optionalFields: { vars: 'Record<string, ref>' },
+  refFields: [],
+  outputs: ['system_text'],
+  example: { id: 'n_txt', type: 'textConcat', text: '结果：{{$n_chat.answerText$}}' },
+  build: (id, o) =>
+    baseNode(
+      id,
+      'textEditor',
+      '文本加工',
+      o,
+      [{ key: 'system_textarea', label: '文本内容', valueType: 'string', renderTypeList: ['textarea'], required: true, value: o.text ?? '' }],
+      [{ key: 'system_text', label: '拼接结果', valueType: 'string', type: 'static' }],
+    ),
+});
+
+defineNode({
+  type: 'variableUpdate',
+  flowNodeType: 'variableUpdate',
+  category: 'logic',
+  summary: '更新全局变量值',
+  requiredFields: [],
+  optionalFields: { updates: 'Array<{variable,value}>' },
+  refFields: [],
+  outputs: [],
+  example: { id: 'n_vu', type: 'variableUpdate', updates: [] },
+  build: (id, o) =>
+    baseNode(id, 'variableUpdate', '变量更新', o, [{ key: 'updateList', valueType: 'any', value: o.updates ?? [] }], []),
+});
+
+// ---------- 5. 代码与 HTTP ----------
+defineNode({
+  type: 'code',
+  flowNodeType: 'code',
+  category: 'code',
+  summary: '代码运行节点（JS/Python 沙箱，支持动态入参和自定义输出）',
+  requiredFields: ['code'],
+  optionalFields: { lang: '"js"|"py"', inputs: 'Record<string, ref|any>', outputs: 'Array<{key,valueType?}>' },
+  refFields: [],
+  outputs: ['system_rawResponse', 'error', '<customOutput.key>'],
+  example: { id: 'n_code', type: 'code', lang: 'js', code: 'function main({q}){ return { out: q }; }', outputs: [{ key: 'out', valueType: 'string' }] },
+  build: (id, o) => {
+    const dynIn: FlowNodeIO[] = Object.entries((o.inputs as Record<string, unknown>) ?? {}).map(([k, v]) => ({
+      ...refInput(k, k, 'any', v, false),
+      canEdit: true,
+    }));
+    const customOut: FlowNodeIO[] = (Array.isArray(o.outputs) ? (o.outputs as Array<Record<string, unknown>>) : []).map((out) => ({
+      id: String(out.key),
+      key: String(out.key),
+      label: String(out.label || out.key),
+      valueType: String(out.valueType || 'string'),
+      type: 'dynamic',
+    }));
+    return baseNode(
+      id,
+      'code',
+      '代码运行',
+      o,
+      [
+        { key: 'codeType', label: '语言', valueType: 'string', renderTypeList: ['hidden'], value: o.lang ?? 'js' },
+        { key: 'code', label: '代码', valueType: 'string', renderTypeList: ['hidden'], value: o.code ?? 'function main() { return {}; }' },
+        ...dynIn,
+      ],
+      [
+        { key: 'system_rawResponse', label: '完整响应', valueType: 'object', type: 'static' },
+        { key: 'error', label: '错误信息', valueType: 'object', type: 'error' },
+        ...customOut,
+      ],
+    );
+  },
+});
+
+defineNode({
+  type: 'http',
+  flowNodeType: 'httpRequest468',
+  category: 'code',
+  summary: 'HTTP 请求节点（严格使用 system_httpHeader 单数与 system_httpJsonBody）',
+  requiredFields: ['url'],
+  optionalFields: { method: 'GET|POST|PUT|DELETE', headers: 'Array<{key,value}>', body: 'string' },
+  refFields: [],
+  outputs: ['httpRawResponse', 'error'],
+  example: { id: 'n_http', type: 'http', method: 'POST', url: 'https://api.example.com/v1', body: '{}' },
+  build: (id, o) =>
+    baseNode(
+      id,
+      'httpRequest468',
+      'HTTP 请求',
+      o,
+      [
+        { key: 'system_httpMethod', valueType: 'string', renderTypeList: ['hidden'], value: o.method ?? 'POST' },
+        { key: 'system_httpReqUrl', valueType: 'string', renderTypeList: ['hidden'], value: o.url ?? '' },
+        { key: 'system_httpHeader', valueType: 'any', renderTypeList: ['custom'], value: o.headers ?? [] },
+        { key: 'system_httpJsonBody', valueType: 'string', renderTypeList: ['hidden'], value: o.body ?? '' },
+      ],
+      [
+        { key: 'httpRawResponse', label: '原始响应', valueType: 'any', type: 'static' },
+        { key: 'error', label: '请求错误', valueType: 'object', type: 'error' },
+      ],
+    ),
+});
+
+// ---------- 6. 工具与子应用 ----------
+defineNode({
+  type: 'toolCall',
+  flowNodeType: 'tools',
+  category: 'tool',
+  summary: 'AI 工具调用节点（连接 pluginModule / tool / toolParams）',
+  requiredFields: ['modelId'],
+  optionalFields: { systemPrompt: 'string', userChatInput: 'ref|string', isResponseAnswerText: 'boolean' },
+  refFields: ['userChatInput'],
+  outputs: ['answerText'],
+  example: { id: 'n_tc', type: 'toolCall', modelId: '<24位ObjectId>', userChatInput: 'n_start:userChatInput' },
+  build: (id, o) =>
+    baseNode(
+      id,
+      'tools',
+      '工具调用',
+      o,
+      [
+        { key: 'modelId', label: 'AI 模型', valueType: 'string', renderTypeList: ['selectLLMModel'], value: o.modelId ?? '' },
+        { key: 'systemPrompt', label: '系统提示词', valueType: 'string', renderTypeList: ['textarea'], value: o.systemPrompt ?? '' },
+        refInput('userChatInput', '用户问题', 'string', o.userChatInput ?? ['n_start', 'userChatInput']),
+        { key: 'isResponseAnswerText', label: '返回AI内容', valueType: 'boolean', renderTypeList: ['hidden'], value: o.isResponseAnswerText ?? false },
+      ],
+      [{ key: 'answerText', label: 'AI 回复', valueType: 'string', type: 'static' }],
+    ),
+});
+
+for (const [type, flowNodeType, label, desc] of [
+  ['pluginModule', 'pluginModule', '插件调用', '调用已发布的工作流插件（需 appId）'],
+  ['appModule', 'appModule', '应用调用', '调用团队内其他应用（需 appId）'],
+  ['tool', 'tool', '系统工具', '调用单个内置/团队工具（需 appId）'],
+  ['toolSet', 'toolSet', '工具集', '挂载整组工具集（需 appId）'],
+] as const) {
+  defineNode({
+    type,
+    flowNodeType,
+    category: 'tool',
+    summary: desc,
+    requiredFields: ['appId'],
+    optionalFields: { params: 'Array<{key,valueType?,toolDescription?}>' },
+    refFields: [],
+    outputs: ['<pluginOutput.key>'],
+    example: { id: `n_${type}`, type, appId: '<appId>' },
+    build: (id, o) => {
+      if (!o.appId) throw cliError('bad_usage', { message: `${type} 需要 appId` });
+      const params = Array.isArray(o.params) ? (o.params as Array<Record<string, unknown>>) : [];
+      return baseNode(
+        id,
+        flowNodeType,
+        label,
+        o,
+        params.map((p) => ({
+          key: String(p.key),
+          label: String(p.label || p.key),
+          valueType: String(p.valueType || 'string'),
+          selectedType: 'agentGenerated',
+          defaultToAgentGenerated: true,
+          toolDescription: String(p.toolDescription || p.desc || p.key),
+        })),
+        [],
+        { pluginId: o.appId },
+      );
+    },
+  });
+}
+
+defineNode({
+  type: 'toolParams',
+  flowNodeType: 'toolParams',
+  category: 'tool',
+  summary: '工具参数提取节点（连在 tools --selectedTools--> toolParams，自动补齐 outputs）',
+  requiredFields: [],
+  optionalFields: { params: 'Array<{key,valueType?,desc?}>' },
+  refFields: [],
+  outputs: ['<param.key>'],
+  example: { id: 'n_tp', type: 'toolParams', params: [{ key: 'city', valueType: 'string', desc: '城市名' }] },
+  build: (id, o) => {
+    const params = Array.isArray(o.params) ? (o.params as Array<Record<string, unknown>>) : [];
+    const inputs: FlowNodeIO[] = params.map((p) => ({
+      key: String(p.key),
+      label: String(p.label || p.key),
+      valueType: String(p.valueType || 'string'),
+      toolDescription: String(p.desc || p.key),
+      selectedType: 'agentGenerated',
+    }));
+    const outputs: FlowNodeIO[] = params.map((p) => ({
+      id: String(p.key),
+      key: String(p.key),
+      label: String(p.label || p.key),
+      valueType: String(p.valueType || 'string'),
+      type: 'dynamic',
+    }));
+    return baseNode(id, 'toolParams', '工具参数', o, inputs, outputs);
+  },
+});
+
+defineNode({
+  type: 'stopTool',
+  flowNodeType: 'stopTool',
+  category: 'tool',
+  summary: '工具调用终止节点',
+  requiredFields: [],
+  optionalFields: {},
+  refFields: [],
+  outputs: [],
+  example: { id: 'n_stop', type: 'stopTool' },
+  build: (id, o) => baseNode(id, 'stopTool', '工具调用终止', o, [], []),
+});
+
+// ---------- 7. 交互节点 ----------
+defineNode({
+  type: 'formInput',
+  flowNodeType: 'formInput',
+  category: 'interactive',
+  summary: '表单输入交互节点（暂停流程等待用户填写表单）',
+  requiredFields: [],
+  optionalFields: { description: 'string', fields: 'Array<{key,label,type}>' },
+  refFields: [],
+  outputs: ['formData', '<field.key>'],
+  example: { id: 'n_form', type: 'formInput', description: '请补充信息', fields: [{ key: 'email', label: '邮箱', type: 'input' }] },
+  build: (id, o) =>
+    baseNode(
+      id,
+      'formInput',
+      '表单输入',
+      o,
+      [
+        { key: 'description', valueType: 'string', value: o.description ?? '' },
+        { key: 'userInputForms', valueType: 'any', value: o.fields ?? [] },
+      ],
+      [{ key: 'formData', label: '表单结果', valueType: 'object', type: 'static' }],
+    ),
+});
+
+defineNode({
+  type: 'userSelect',
+  flowNodeType: 'userSelect',
+  category: 'interactive',
+  summary: '用户选择交互节点（展示选项按钮并按选择走不同分支）',
+  requiredFields: [],
+  optionalFields: { description: 'string', options: 'Array<{key,value}>' },
+  refFields: [],
+  outputs: ['selectResult'],
+  example: { id: 'n_sel', type: 'userSelect', description: '请选择', options: [{ key: 'opt1', value: '同意' }] },
+  build: (id, o) =>
+    baseNode(
+      id,
+      'userSelect',
+      '用户选择',
+      o,
+      [
+        { key: 'description', valueType: 'string', value: o.description ?? '' },
+        { key: 'userSelectOptions', valueType: 'any', value: o.options ?? [] },
+      ],
+      [{ key: 'selectResult', label: '选择结果', valueType: 'string', type: 'static' }],
+    ),
+});
+
+// ---------- 8. 容器与循环 ----------
+defineNode({
+  type: 'loopRun',
+  flowNodeType: 'loopRun',
+  category: 'container',
+  summary: '批量执行容器节点（遍历数组逐项执行子流程）',
+  requiredFields: ['loopInputArray'],
+  optionalFields: {},
+  refFields: ['loopInputArray'],
+  outputs: ['loopOutputArray'],
+  example: { id: 'n_loop', type: 'loopRun', loopInputArray: 'n_code:items' },
+  build: (id, o) => {
+    if (!o.loopInputArray) throw cliError('bad_usage', { message: 'loopRun 需要 loopInputArray 引用' });
+    return baseNode(
+      id,
+      'loopRun',
+      '批量执行',
+      o,
+      [refInput('loopInputArray', '数组输入', 'arrayAny', o.loopInputArray)],
+      [{ key: 'loopOutputArray', label: '执行结果', valueType: 'arrayAny', type: 'static' }],
+    );
+  },
+});
+
+for (const [type, flowNodeType, label, desc] of [
+  ['loopRunStart', 'loopRunStart', '批量执行开始', 'loopRun 容器内起点'],
+  ['loopRunBreak', 'loopRunBreak', '退出循环', '提前跳出循环容器'],
+  ['parallelRun', 'parallelRun', '并行执行', '并行执行容器节点'],
+  ['loopStart', 'loopStart', '循环开始', '通用循环容器起点'],
+  ['loopEnd', 'loopEnd', '循环结束', '通用循环容器终点'],
+  ['emptyNode', 'emptyNode', '空节点', '流程汇合/占位空节点'],
+  ['comment', 'comment', '画布注释', '纯画布说明便签，不参与执行'],
+  ['customFeedback', 'customFeedback', '自定义反馈', '写入自定义业务反馈日志'],
+] as const) {
+  defineNode({
+    type,
+    flowNodeType,
+    category: type.includes('loop') || type === 'parallelRun' ? 'container' : 'utility',
+    summary: desc,
+    requiredFields: [],
+    optionalFields: {},
+    refFields: [],
+    outputs: [],
+    example: { id: `n_${type}`, type },
+    build: (id, o) => baseNode(id, flowNodeType, label, o, [], []),
+  });
+}
+
+defineNode({
+  type: 'raw',
+  flowNodeType: '*',
+  category: 'utility',
+  summary: '透传任意 FastGPT 原生节点 JSON（用于未内置的新节点）',
+  requiredFields: ['node'],
+  optionalFields: {},
+  refFields: [],
+  outputs: ['<custom>'],
+  example: { id: 'n_raw', type: 'raw', node: { nodeId: 'n_raw', flowNodeType: 'custom', name: '自定义', inputs: [], outputs: [] } },
+  build: (_id, o) => {
+    if (!o.node || typeof o.node !== 'object') throw cliError('bad_usage', { message: 'raw 节点需要 node 对象' });
+    return structuredClone(o.node as FlowNode);
+  },
+});
+
+/** 列出全部已注册节点（36/36 全覆盖） */
+export function listNodeSpecs(snapshot?: DslSnapshot | null): Array<{
+  type: string;
+  flowNodeType: string;
+  category: NodeCategory;
+  summary: string;
+  supportedInSnapshot?: boolean;
+}> {
+  const snapSet = snapshot?.flowNodeTypes?.length ? new Set(snapshot.flowNodeTypes) : null;
+  return [...NODE_REGISTRY.values()].map((s) => ({
+    type: s.type,
+    flowNodeType: s.flowNodeType,
+    category: s.category,
+    summary: s.summary,
+    ...(snapSet ? { supportedInSnapshot: s.flowNodeType === '*' || snapSet.has(s.flowNodeType) } : {}),
+  }));
+}
+
+/** 查询单个节点的完整 Schema（带版本快照双层校验提示） */
+export function getNodeSchema(nodeType: string, snapshot?: DslSnapshot | null): Record<string, unknown> {
+  const spec =
+    NODE_REGISTRY.get(nodeType) ??
+    [...NODE_REGISTRY.values()].find((s) => s.flowNodeType === nodeType);
+
+  if (!spec) {
+    const suggestion = suggestClosest(nodeType, NODE_REGISTRY.keys());
+    throw cliError('bad_usage', {
+      message: `未知节点类型：${nodeType}`,
+      hint: suggestion
+        ? `你是不是想查：fastgpt schema ${suggestion}`
+        : '运行 fastgpt schema 查看全部 36 个节点类型',
+      nextCommand: suggestion ? `fastgpt schema ${suggestion}` : 'fastgpt schema',
+      details: { availableCount: NODE_REGISTRY.size },
+    });
+  }
+
+  const snapSet = snapshot?.flowNodeTypes?.length ? new Set(snapshot.flowNodeTypes) : null;
+  const supported = snapSet ? spec.flowNodeType === '*' || snapSet.has(spec.flowNodeType) : undefined;
+
+  return {
+    ok: true,
+    type: spec.type,
+    flowNodeType: spec.flowNodeType,
+    category: spec.category,
+    summary: spec.summary,
+    requiredFields: spec.requiredFields,
+    optionalFields: spec.optionalFields,
+    refFields: spec.refFields,
+    outputs: spec.outputs,
+    example: spec.example,
+    ...(snapshot
+      ? {
+          dslVersion: snapshot.version,
+          supportedInVersion: supported,
+          ...(supported === false ? { warning: `当前账号实例版本 ${snapshot.version} 的前端枚举中未发现 ${spec.flowNodeType}` } : {}),
+        }
+      : {}),
+  };
+}
+
+/** 将简写 DSL 或 FastGPT 原生导出 JSON 转为标准 { nodes, edges, chatConfig } */
+export function buildFromDsl(dsl: {
+  nodes?: Array<Record<string, unknown>>;
+  edges?: Array<FlowEdge | [string, string, string?]>;
+  chatConfig?: Record<string, unknown>;
+}): { nodes: FlowNode[]; edges: FlowEdge[]; chatConfig: Record<string, unknown>; native: boolean } {
+  const rawNodes = dsl.nodes ?? [];
+  const isNative = rawNodes.length > 0 && !rawNodes.some((n) => typeof n.type === 'string');
+
+  if (isNative) {
+    return {
+      nodes: structuredClone(rawNodes) as FlowNode[],
+      edges: (dsl.edges ?? []).map((e) => (Array.isArray(e) ? edge(e[0], e[1], e[2]) : e)),
+      chatConfig: dsl.chatConfig ?? { variables: [], entryPoints: [] },
+      native: true,
+    };
+  }
+
+  const nodes: FlowNode[] = [];
+  for (const specObj of rawNodes) {
+    const typeName = String(specObj.type ?? '');
+    const spec = NODE_REGISTRY.get(typeName);
+    if (!spec) {
+      const suggestion = suggestClosest(typeName, NODE_REGISTRY.keys());
+      throw cliError('bad_usage', {
+        message: `未知节点类型：${typeName}`,
+        hint: suggestion ? `你是不是想写 "${suggestion}"？` : '运行 fastgpt schema 查看全部 36 个节点',
+        nextCommand: suggestion ? `fastgpt schema ${suggestion}` : 'fastgpt schema',
+      });
+    }
+    const { type: _t, id, ...rest } = specObj;
+    const opts: Record<string, unknown> = { ...rest };
+    // 仅对声明的 refFields 展开 "nodeId:outputKey" 简写，绝不误伤 model/name/url！
+    for (const rf of spec.refFields) {
+      if (rf in opts) opts[rf] = normalizeRef(opts[rf]);
+    }
+    nodes.push(spec.build(String(id ?? `n_${nodes.length + 1}`), opts));
+  }
+
+  return {
+    nodes,
+    edges: (dsl.edges ?? []).map((e) => (Array.isArray(e) ? edge(e[0], e[1], e[2]) : e)),
+    chatConfig: dsl.chatConfig ?? { variables: [], entryPoints: [] },
+    native: false,
+  };
+}

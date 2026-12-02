@@ -18,3 +18,7 @@ dist/
 # 测试产物
 /output/
 /test-output/
+
+# v2 build & deps
+v2/node_modules/
+v2/dist/

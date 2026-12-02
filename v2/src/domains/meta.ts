@@ -1,0 +1,172 @@
+/**
+ * 顶层元自省域：help / describe / status。
+ * 全部离线或只读安全，确保 Agent 永远无需翻源码即可精准掌握 CLI 能力。
+ */
+import { z } from 'zod';
+import { defineCommand, registry, type DomainName } from '../core/command.ts';
+import { buildCommandDescribe, buildDomainHelp, buildRootHelp } from '../core/schema-gen.ts';
+import { cliError, suggestClosest } from '../core/errors.ts';
+import { resolveAccount } from '../infra/account.ts';
+import { FastGPTClient } from '../infra/client.ts';
+import { DslVersionStore } from '../infra/dsl-store.ts';
+import { isLoopbackBypassed } from '../infra/net-env.ts';
+import { getNodeSchema, listNodeSpecs } from '../dsl/nodes.ts';
+import pkg from '../../package.json' with { type: 'json' };
+
+const VALID_DOMAINS = new Set<DomainName>(['meta', 'env', 'wf', 'kb', 'run', 'iam', 'dev']);
+
+export function registerMetaDomain(): void {
+  defineCommand({
+    name: 'help',
+    domain: 'meta',
+    summary: '极简意图路由与分域帮助（<1.5KB）',
+    offline: true,
+    positionals: [{ name: 'target', required: false, desc: '可选：域名（如 wf / kb / env）或命令名' }],
+    flags: z.object({
+      brief: z.boolean().default(false).describe('精简输出（默认已极简，保留向后兼容）'),
+    }),
+    examples: ['fastgpt help', 'fastgpt help wf', 'fastgpt help wf ship'],
+    run({ positionals }) {
+      if (positionals.length === 0) {
+        return buildRootHelp(registry, pkg.version);
+      }
+      const first = positionals[0]!;
+      if (positionals.length === 1 && VALID_DOMAINS.has(first as DomainName)) {
+        return buildDomainHelp(registry, first as DomainName);
+      }
+      const matched = registry.match(positionals);
+      if (matched) {
+        return buildCommandDescribe(matched.cmd);
+      }
+      const hint = suggestClosest(positionals.join(' '), registry.allNames(true));
+      throw cliError('unknown_command', {
+        message: `未找到帮助主题：${positionals.join(' ')}`,
+        hint: hint ? `你是不是想查：fastgpt describe ${hint}` : '运行 fastgpt help 查看全部域',
+        nextCommand: hint ? `fastgpt describe ${hint}` : 'fastgpt help',
+      });
+    },
+  });
+
+  defineCommand({
+    name: 'describe',
+    domain: 'meta',
+    summary: '输出单条命令的精确参数 Schema、示例及管道 Stage 列表',
+    offline: true,
+    positionals: [{ name: 'command', required: true, variadic: true, desc: '命令名，如 wf ship / env account' }],
+    examples: ['fastgpt describe env account', 'fastgpt describe env dsl'],
+    run({ positionals }) {
+      const matched = registry.match(positionals);
+      if (!matched) {
+        const joined = positionals.join(' ');
+        const suggestion = suggestClosest(joined, registry.allNames(true));
+        throw cliError('unknown_command', {
+          message: `未知命令：${joined}`,
+          hint: suggestion ? `你是不是想查：fastgpt describe ${suggestion}` : '运行 fastgpt help 查看可用命令',
+          nextCommand: suggestion ? `fastgpt describe ${suggestion}` : 'fastgpt help',
+        });
+      }
+      return buildCommandDescribe(matched.cmd);
+    },
+  });
+
+  defineCommand({
+    name: 'schema',
+    domain: 'meta',
+    summary: '离线查询 36 个节点 DSL 能力清单、字段约束与示例（自动叠加当前账号 DSL 版本快照）',
+    offline: true,
+    positionals: [{ name: 'nodeType', required: false, desc: '节点类型（如 chat / code / datasetSearch），不传则列出全部 36 个节点' }],
+    examples: ['fastgpt schema', 'fastgpt schema datasetSearch', 'fastgpt schema code --compact'],
+    run({ args, global }) {
+      const acc = resolveAccount(global.account);
+      const store = new DslVersionStore(acc.home);
+      const snapshot = store.loadSnapshot(global.dslVersion);
+      const nodeType = args.nodeType as string | undefined;
+
+      if (!nodeType) {
+        const nodes = listNodeSpecs(snapshot);
+        return {
+          ok: true,
+          total: nodes.length,
+          dslVersion: snapshot?.version ?? 'builtin',
+          nodes,
+          next: 'fastgpt schema <nodeType> 查看单节点字段、引用与示例',
+        };
+      }
+      return getNodeSchema(nodeType, snapshot);
+    },
+  });
+
+  defineCommand({
+    name: 'status',
+    domain: 'meta',
+    summary: '环境健康自检与下一步状态机（合并原 start / doctor / info）',
+    offline: true,
+    aliases: ['meta status'],
+    flags: z.object({
+      deep: z.boolean().default(false).describe('是否联网拉取实例版本与登录态详情'),
+    }),
+    examples: ['fastgpt status', 'fastgpt status --deep'],
+    async run({ flags, global }) {
+      const acc = resolveAccount(global.account);
+      const client = new FastGPTClient(acc.home);
+      const dsl = new DslVersionStore(acc.home);
+      const cfg = client.loadConfig();
+      const dslState = dsl.getActiveState();
+      const base = client.getBase();
+      const hasCookie = Boolean(client.cookieHeader);
+
+      let remoteVersion: string | null = null;
+      let loggedIn: boolean | null = hasCookie ? null : false;
+
+      if (flags.deep && base) {
+        try {
+          const initData = await client.get<{ systemVersion?: string }>('/api/common/system/getInitData', { auth: false, timeoutMs: 5000 });
+          remoteVersion = initData?.systemVersion ?? null;
+        } catch {
+          remoteVersion = null;
+        }
+        if (hasCookie) {
+          try {
+            await client.get('/api/support/user/account/tokenLogin', { timeoutMs: 5000 });
+            loggedIn = true;
+          } catch {
+            loggedIn = false;
+          }
+        }
+      }
+
+      let nextCommand = 'fastgpt help';
+      let why = '环境已就绪';
+      if (!base) {
+        nextCommand = 'fastgpt env init --preset cn';
+        why = '尚未配置 FastGPT 服务地址';
+      } else if (!hasCookie || loggedIn === false) {
+        nextCommand = 'fastgpt env login --scan --no-wait';
+        why = '尚未登录或登录态已失效';
+      }
+
+      return {
+        ok: true,
+        version: pkg.version,
+        account: { name: acc.name, source: acc.source, home: acc.home },
+        service: {
+          base: base || null,
+          configured: Boolean(base),
+          hasCookie,
+          ...(loggedIn !== null ? { loggedIn } : {}),
+          configuredVersion: cfg.systemVersion ?? null,
+          ...(remoteVersion ? { remoteVersion } : {}),
+        },
+        dsl: {
+          activeVersion: dslState.version,
+          autoSync: dslState.autoSync,
+          cachedVersions: dsl.listVersions().map((v) => v.version),
+          ...(remoteVersion && dslState.version && remoteVersion !== dslState.version ? { drifted: true } : {}),
+        },
+        network: { loopbackBypassed: isLoopbackBypassed() },
+        why,
+        next: nextCommand,
+      };
+    },
+  });
+}
