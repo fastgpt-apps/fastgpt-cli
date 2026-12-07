@@ -41,7 +41,7 @@
     "typecheck": "bunx tsc --noEmit",
     "build:node": "bun build src/index.ts --target=bun --minify --define __BUILD_COMMIT__='\"v2.0.0\"' --outfile bin/fastgpt.mjs && node -e \"const fs=require('fs'),p='bin/fastgpt.mjs';const s=fs.readFileSync(p,'utf8').replace(/^#!.*\\n/,'').replace(/^\\/\\/ @bun\\n/,'');fs.writeFileSync(p,'#!/usr/bin/env node\\n'+s);fs.chmodSync(p,0o755);\"",
     "build:bin": "bun build --compile --minify --define __BUILD_COMMIT__=\"\\\"$(git rev-parse --short HEAD 2>/dev/null || echo dev)\\\"\" --define __BUILD_TIME__=\"\\\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\\\"\" src/index.ts --outfile dist/fastgpt",
-    "install:local": "bun run build:bin && mkdir -p ~/.local/bin && cp dist/fastgpt ~/.local/bin/fastgpt && chmod +x ~/.local/bin/fastgpt",
+    "install:local": "bun run build:bin && mkdir -p ~/.local/bin && rm -f ~/.local/bin/fastgpt && cp dist/fastgpt ~/.local/bin/fastgpt && chmod +x ~/.local/bin/fastgpt",
     "prepublishOnly": "bun test && bun run typecheck && bun run build:node"
   },
   "dependencies": {

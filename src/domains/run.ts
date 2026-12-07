@@ -183,7 +183,16 @@ export interface SilentUiCheckDiagnostic {
 export interface FailedTraceNode {
   nodeId: string;
   name: string;
+  type?: string;
   error: string;
+}
+
+export interface SilentLogCheckDiagnostic {
+  chatId: string;
+  dataId?: string;
+  executedNodes?: number;
+  failedCount: number;
+  failedNodes: FailedTraceNode[];
 }
 
 /** 递归提取执行轨迹（含 childrenResponses）中的所有报错节点 */
@@ -197,6 +206,7 @@ export function collectFailedTraceNodes(nodes: Array<Record<string, unknown>> | 
         out.push({
           nodeId: String(n.nodeId ?? ''),
           name: String(n.moduleName ?? n.nodeId ?? ''),
+          ...(n.moduleType ? { type: String(n.moduleType) } : {}),
           error: String(err).slice(0, 240),
         });
       }
@@ -207,6 +217,68 @@ export function collectFailedTraceNodes(nodes: Array<Record<string, unknown>> | 
   };
   walk(nodes);
   return out;
+}
+
+/**
+ * 静默日志轨迹兜底诊断（与 silentUiCheckOnFailure 完全对称）：
+ * 当 run / wf test 无返回或失败时静默查询本次会话轨迹并筛选报错节点；
+ * 仅在查出报错节点时返回精简诊断块，无报错、未登录或超时一律静默返回 null。
+ */
+export async function silentLogCheckOnFailure(opts: {
+  client: FastGPTClient;
+  appId: string;
+  chatId: string;
+  responseData?: Array<Record<string, unknown>>;
+}): Promise<SilentLogCheckDiagnostic | null> {
+  // 1. 响应已携带 responseData（传了 --trace）时直接筛选，零额外请求
+  const inlineFailed = collectFailedTraceNodes(opts.responseData);
+  if (inlineFailed.length > 0) {
+    return {
+      chatId: opts.chatId,
+      executedNodes: opts.responseData?.length,
+      failedCount: inlineFailed.length,
+      failedNodes: inlineFailed,
+    };
+  }
+  if (!opts.client.cookieHeader) return null;
+
+  try {
+    // 2. 拉取本会话最新 AI 消息 dataId（兼容服务端极短异步落库延迟，最多重试 1 次）
+    let dataId: string | undefined;
+    for (let attempt = 0; attempt < 2 && !dataId; attempt++) {
+      if (attempt > 0) await new Promise((r) => setTimeout(r, 250));
+      const rec = await opts.client
+        .post<{ list?: Array<{ obj?: string; dataId?: string }> }>(
+          '/api/core/chat/record/getRecords_v2',
+          { appId: opts.appId, chatId: opts.chatId, offset: 0, pageSize: 6 },
+          { timeoutMs: 5000, retries: 0 },
+        )
+        .catch(() => null);
+      const lastAi = [...(rec?.list ?? [])].reverse().find((r) => r.obj === 'AI');
+      if (lastAi?.dataId) dataId = lastAi.dataId;
+    }
+    if (!dataId) return null;
+
+    // 3. 拉取节点轨迹并递归筛选报错节点
+    const resNodes = await opts.client
+      .get<Array<Record<string, unknown>>>(
+        `/api/core/chat/record/getResData?appId=${encodeURIComponent(opts.appId)}&chatId=${encodeURIComponent(opts.chatId)}&dataId=${encodeURIComponent(dataId)}`,
+        { timeoutMs: 5000, retries: 0 },
+      )
+      .catch(() => null);
+    const failedNodes = collectFailedTraceNodes(resNodes);
+    if (failedNodes.length === 0) return null;
+
+    return {
+      chatId: opts.chatId,
+      dataId,
+      ...(Array.isArray(resNodes) ? { executedNodes: resNodes.length } : {}),
+      failedCount: failedNodes.length,
+      failedNodes,
+    };
+  } catch {
+    return null;
+  }
 }
 
 export interface RunOnceResult {
@@ -223,11 +295,12 @@ export interface RunOnceResult {
   next_command?: string;
   diagnosticWarning?: string;
   failedNodes?: FailedTraceNode[];
+  logCheck?: SilentLogCheckDiagnostic;
   uiCheck?: SilentUiCheckDiagnostic;
   responseData?: Array<Record<string, unknown>>;
 }
 
-/** 调用 OpenAPI /api/v1/chat/completions 执行一次对话（支持 --file / --file-local 与失败静默 ui-check） */
+/** 调用 OpenAPI /api/v1/chat/completions 执行一次对话（支持 --file / --file-local 与失败静默 log-check + ui-check） */
 export async function executeAppOnce(opts: {
   client: FastGPTClient;
   accountHome: string;
@@ -243,10 +316,14 @@ export async function executeAppOnce(opts: {
   timeoutSec?: number;
   /** 工作流无返回或报错时是否静默执行一次画布 ui-check（默认 true；run batch 关闭） */
   autoUiCheck?: boolean;
-  /** 空回答且未传 --trace 时是否自动补查一次轨迹提取真实节点报错（默认 true；run batch 关闭） */
+  /** 工作流无返回或报错时是否静默查询执行日志筛选报错节点（默认 true；run batch 关闭） */
+  autoLogCheck?: boolean;
+  /** @deprecated 兼容别名，同 autoLogCheck */
   autoTraceDiagnose?: boolean;
   /** 可选注入画布检查器（便于单元测试） */
   uiChecker?: typeof silentUiCheckOnFailure;
+  /** 可选注入日志检查器（便于单元测试） */
+  logChecker?: typeof silentLogCheckOnFailure;
 }): Promise<RunOnceResult> {
   const keyInfo = resolveApiKey(opts.accountHome, opts.accountName, opts.key);
   if (!keyInfo.key) {
@@ -337,6 +414,14 @@ export async function executeAppOnce(opts: {
     return checker({ client: opts.client, accountHome: opts.accountHome, appId: opts.appId });
   };
 
+  const runSilentLogCheck = async (
+    responseData?: Array<Record<string, unknown>>,
+  ): Promise<SilentLogCheckDiagnostic | null> => {
+    if (opts.autoLogCheck === false || opts.autoTraceDiagnose === false) return null;
+    const checker = opts.logChecker ?? silentLogCheckOnFailure;
+    return checker({ client: opts.client, appId: opts.appId, chatId, responseData });
+  };
+
   const formatUiCheckHint = (ui: SilentUiCheckDiagnostic): string => {
     if (ui.offenders?.length) {
       return `静默画布检查发现 ${ui.offenders.length} 个报错节点：${ui.offenders
@@ -350,16 +435,35 @@ export async function executeAppOnce(opts: {
     return `静默画布检查发现异常（${ui.verdict}）`;
   };
 
+  const formatLogCheckHint = (log: SilentLogCheckDiagnostic): string => {
+    return `静默日志检查发现 ${log.failedCount} 个报错节点：${log.failedNodes
+      .slice(0, 3)
+      .map((n) => `${n.name}(${n.nodeId}): ${n.error}`)
+      .join(' | ')}`;
+  };
+
   const rawText = await res.text();
   if (!res.ok) {
-    const uiCheck = await runSilentUiCheck();
+    const [logCheck, uiCheck] = await Promise.all([runSilentLogCheck(), runSilentUiCheck()]);
+    const hints = [logCheck ? formatLogCheckHint(logCheck) : '', uiCheck ? formatUiCheckHint(uiCheck) : ''].filter(Boolean);
     throw cliError('api_error', {
-      message: `对话接口返回 HTTP ${res.status}`,
-      ...(uiCheck ? { hint: formatUiCheckHint(uiCheck), nextCommand: `fastgpt wf ui ${opts.appId} --no-cache` } : {}),
+      message: `对话接口返回 HTTP ${res.status}${logCheck?.failedNodes[0] ? `（节点「${logCheck.failedNodes[0].name}」报错：${logCheck.failedNodes[0].error}）` : ''}`,
+      ...(hints.length > 0 ? { hint: hints.join('；') } : {}),
+      ...(logCheck
+        ? {
+            nextCommand: logCheck.dataId
+              ? `fastgpt run trace ${opts.appId} ${chatId} ${logCheck.dataId}`
+              : `fastgpt run trace ${opts.appId} ${chatId}`,
+          }
+        : uiCheck
+          ? { nextCommand: `fastgpt wf ui ${opts.appId} --no-cache` }
+          : {}),
       details: {
         appId: opts.appId,
+        chatId,
         status: res.status,
         preview: rawText.slice(0, 300),
+        ...(logCheck ? { failedNodes: logCheck.failedNodes, logCheck } : {}),
         ...(uiCheck ? { uiCheck } : {}),
       },
     });
@@ -372,13 +476,25 @@ export async function executeAppOnce(opts: {
   try {
     json = JSON.parse(rawText);
   } catch {
-    const uiCheck = await runSilentUiCheck();
+    const [logCheck, uiCheck] = await Promise.all([runSilentLogCheck(), runSilentUiCheck()]);
+    const hints = [logCheck ? formatLogCheckHint(logCheck) : '', uiCheck ? formatUiCheckHint(uiCheck) : ''].filter(Boolean);
     throw cliError('api_error', {
-      message: '对话接口返回了非 JSON 响应',
-      ...(uiCheck ? { hint: formatUiCheckHint(uiCheck), nextCommand: `fastgpt wf ui ${opts.appId} --no-cache` } : {}),
+      message: `对话接口返回了非 JSON 响应${logCheck?.failedNodes[0] ? `（节点「${logCheck.failedNodes[0].name}」报错：${logCheck.failedNodes[0].error}）` : ''}`,
+      ...(hints.length > 0 ? { hint: hints.join('；') } : {}),
+      ...(logCheck
+        ? {
+            nextCommand: logCheck.dataId
+              ? `fastgpt run trace ${opts.appId} ${chatId} ${logCheck.dataId}`
+              : `fastgpt run trace ${opts.appId} ${chatId}`,
+          }
+        : uiCheck
+          ? { nextCommand: `fastgpt wf ui ${opts.appId} --no-cache` }
+          : {}),
       details: {
         appId: opts.appId,
+        chatId,
         preview: rawText.slice(0, 300),
+        ...(logCheck ? { failedNodes: logCheck.failedNodes, logCheck } : {}),
         ...(uiCheck ? { uiCheck } : {}),
       },
     });
@@ -387,32 +503,27 @@ export async function executeAppOnce(opts: {
   const unresolvedVars = [...new Set(answer.match(UNRESOLVED_VAR_RE) ?? [])];
   const emptyAnswer = answer.trim().length === 0;
   const respNodes = Array.isArray(json.responseData) ? json.responseData : [];
-  let failedNodes: FailedTraceNode[] = collectFailedTraceNodes(respNodes);
+  const inlineFailedNodes = collectFailedTraceNodes(respNodes);
+  const hasFailure = emptyAnswer || unresolvedVars.length > 0 || inlineFailedNodes.length > 0;
 
-  // 关键修复 A18 + A35：空回答时优先提取节点真实报错（未传 --trace 时自动补查一次轨迹），再查 publishedVersionId
   let rootCause: string | undefined;
   let hint: string | undefined;
   let nextCommand: string | undefined;
   let diagnosticWarning: string | undefined;
+  let logCheck: SilentLogCheckDiagnostic | undefined;
   let uiCheck: SilentUiCheckDiagnostic | undefined;
 
-  if (emptyAnswer) {
-    if (failedNodes.length > 0) {
-      const first = failedNodes[0]!;
-      rootCause = 'node_runtime_error';
-      hint = `工作流节点「${first.name}」执行报错：${first.error}`;
-      nextCommand = `fastgpt run trace ${opts.appId} ${chatId}`;
-    } else if (opts.client.cookieHeader) {
+  if (hasFailure) {
+    // 复刻 ui-check：无返回或失败时，并发静默执行「日志轨迹诊断 + 画布 ui-check」（+ 空回答时查发布态）
+    const checkPublishState = async (): Promise<'unpublished' | 'published' | 'no_cookie' | 'error'> => {
+      if (!emptyAnswer) return 'published';
+      if (!opts.client.cookieHeader) return 'no_cookie';
       try {
         const detail = await opts.client.get<{
           publishedVersionId?: string | null;
-          nodes?: unknown[];
-          modules?: unknown[];
         }>(`/api/core/app/detail?appId=${encodeURIComponent(opts.appId)}`, { timeoutMs: 6000 });
-
         let unpublished = !detail?.publishedVersionId;
         if (unpublished) {
-          // 双确认：少数老版本实例 detail 可能不返回 publishedVersionId，再核查 version/list
           const versRaw = await opts.client
             .post<{ list?: Array<{ isPublish?: boolean }> } | Array<{ isPublish?: boolean }>>(
               '/api/core/app/version/list',
@@ -421,73 +532,54 @@ export async function executeAppOnce(opts: {
             )
             .catch(() => null);
           const vList = Array.isArray(versRaw) ? versRaw : versRaw?.list ?? [];
-          if (detail && 'publishedVersionId' in detail) {
-            unpublished = !detail.publishedVersionId;
-          } else {
-            unpublished = !vList.some((v) => v.isPublish === true);
-          }
+          unpublished =
+            detail && 'publishedVersionId' in detail
+              ? !detail.publishedVersionId
+              : !vList.some((v) => v.isPublish === true);
         }
-
-        if (unpublished) {
-          rootCause = 'app_not_published';
-          hint = '该应用尚未发布正式版本（publishedVersionId 为空），OpenAPI 调用会静默返回空回答';
-          nextCommand = `fastgpt wf ver publish ${opts.appId}`;
-        } else {
-          // 已发布却空回答且未传 --trace：自动补查一次本次会话最新节点轨迹，直接暴露如 "Input array length cannot be greater than 100" 等真因
-          let traceDataId: string | undefined;
-          if (opts.autoTraceDiagnose !== false) {
-            const rec = await opts.client
-              .post<{ list?: Array<{ obj?: string; dataId?: string }> }>(
-                '/api/core/chat/record/getRecords_v2',
-                { appId: opts.appId, chatId, offset: 0, pageSize: 6 },
-                { timeoutMs: 5000, retries: 0 },
-              )
-              .catch(() => null);
-            const lastAi = [...(rec?.list ?? [])].reverse().find((r) => r.obj === 'AI');
-            if (lastAi?.dataId) {
-              traceDataId = lastAi.dataId;
-              const resNodes = await opts.client
-                .get<Array<Record<string, unknown>>>(
-                  `/api/core/chat/record/getResData?appId=${encodeURIComponent(opts.appId)}&chatId=${encodeURIComponent(chatId)}&dataId=${encodeURIComponent(lastAi.dataId)}`,
-                  { timeoutMs: 5000, retries: 0 },
-                )
-                .catch(() => null);
-              failedNodes = collectFailedTraceNodes(resNodes);
-            }
-          }
-
-          if (failedNodes.length > 0) {
-            const first = failedNodes[0]!;
-            rootCause = 'node_runtime_error';
-            hint = `工作流节点「${first.name}」执行报错：${first.error}`;
-            nextCommand = traceDataId
-              ? `fastgpt run trace ${opts.appId} ${chatId} ${traceDataId}`
-              : `fastgpt run trace ${opts.appId} ${chatId}`;
-          } else {
-            rootCause = 'empty_workflow_output';
-            hint = `应用已发布但返回空回答。请按可能性排查：① 当前 OpenAPI Key（来源：${keyInfo.source}）是否属于该实例/团队；② 工作流是否未执行到回复节点或中途报错`;
-            nextCommand = traceDataId
-              ? `fastgpt run trace ${opts.appId} ${chatId} ${traceDataId}`
-              : `fastgpt run trace ${opts.appId} ${chatId}`;
-          }
-        }
+        return unpublished ? 'unpublished' : 'published';
       } catch (e) {
         diagnosticWarning = `空回答根因探测失败：${e instanceof Error ? e.message : String(e)}`;
-        hint = `空回答，建议检查 OpenAPI Key 来源（fastgpt env key show）及执行轨迹`;
+        return 'error';
+      }
+    };
+
+    const [foundLog, foundUi, pubState] = await Promise.all([
+      runSilentLogCheck(respNodes),
+      runSilentUiCheck(),
+      checkPublishState(),
+    ]);
+
+    if (foundLog) logCheck = foundLog;
+    if (foundUi) uiCheck = foundUi;
+
+    if (pubState === 'unpublished') {
+      rootCause = 'app_not_published';
+      hint = '该应用尚未发布正式版本（publishedVersionId 为空），OpenAPI 调用会静默返回空回答';
+      nextCommand = `fastgpt wf ver publish ${opts.appId}`;
+    } else if (logCheck) {
+      const first = logCheck.failedNodes[0]!;
+      rootCause = 'node_runtime_error';
+      hint = `工作流节点「${first.name}」执行报错：${first.error}`;
+      nextCommand = logCheck.dataId
+        ? `fastgpt run trace ${opts.appId} ${chatId} ${logCheck.dataId}`
+        : `fastgpt run trace ${opts.appId} ${chatId}`;
+    } else if (emptyAnswer) {
+      if (pubState === 'no_cookie') {
+        hint = '空回答（未登录 Cookie 无法自动探测发布状态与日志），请核查应用是否已发布及 OpenAPI Key 归属';
+        nextCommand = 'fastgpt env key show';
+      } else if (pubState === 'error') {
+        hint = '空回答，建议检查 OpenAPI Key 来源（fastgpt env key show）及执行轨迹';
+        nextCommand = `fastgpt run trace ${opts.appId} ${chatId}`;
+      } else {
+        rootCause = 'empty_workflow_output';
+        hint = `应用已发布但返回空回答。请按可能性排查：① 当前 OpenAPI Key（来源：${keyInfo.source}）是否属于该实例/团队；② 工作流是否未执行到回复节点或中途报错`;
         nextCommand = `fastgpt run trace ${opts.appId} ${chatId}`;
       }
-    } else {
-      hint = '空回答（未登录 Cookie 无法自动探测发布状态），请核查应用是否已发布及 OpenAPI Key 归属';
-      nextCommand = 'fastgpt env key show';
     }
-  }
 
-  // 当工作流无返回、存在节点报错或未替换变量时，静默执行一次画布 ui-check；仅画布报错时附带返回
-  if (emptyAnswer || failedNodes.length > 0 || unresolvedVars.length > 0) {
-    const found = await runSilentUiCheck();
-    if (found) {
-      uiCheck = found;
-      const uiSummary = formatUiCheckHint(found);
+    if (uiCheck) {
+      const uiSummary = formatUiCheckHint(uiCheck);
       if (emptyAnswer && (!rootCause || rootCause === 'empty_workflow_output')) {
         rootCause = 'canvas_validation_error';
         hint = uiSummary;
@@ -511,7 +603,7 @@ export async function executeAppOnce(opts: {
     ...(hint ? { hint } : {}),
     ...(nextCommand ? { next_command: nextCommand } : {}),
     ...(diagnosticWarning ? { diagnosticWarning } : {}),
-    ...(failedNodes.length > 0 ? { failedNodes } : {}),
+    ...(logCheck ? { failedNodes: logCheck.failedNodes, logCheck } : {}),
     ...(uiCheck ? { uiCheck } : {}),
     ...(opts.detail && json.responseData ? { responseData: json.responseData } : {}),
   };
@@ -531,6 +623,7 @@ export function registerRunDomain(): void {
       key: z.string().optional().describe('显式指定 OpenAPI Key'),
       chatId: z.string().optional().describe('复用已有会话 ID'),
       trace: z.boolean().default(false).describe('是否返回节点级执行明细'),
+      'log-check': z.boolean().default(true).describe('工作流无返回或报错时自动静默查询执行日志并筛选报错节点（可用 --no-log-check 关闭）'),
       'ui-check': z.boolean().default(true).describe('工作流无返回或报错时自动静默执行一次画布检查（可用 --no-ui-check 关闭）'),
       timeout: z.number().default(300).describe('请求超时秒数（默认 300s，适合复杂长工作流）'),
     }),
@@ -556,6 +649,7 @@ export function registerRunDomain(): void {
         localFiles: flags['file-local'],
         detail: flags.trace,
         timeoutSec: flags.timeout,
+        autoLogCheck: flags['log-check'],
         autoUiCheck: flags['ui-check'],
       });
     },
@@ -646,7 +740,7 @@ export function registerRunDomain(): void {
             detail: false,
             timeoutSec: flags.timeout,
             autoUiCheck: false,
-            autoTraceDiagnose: false,
+            autoLogCheck: false,
           });
           return {
             ok: res.ok,

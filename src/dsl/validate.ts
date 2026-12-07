@@ -328,6 +328,19 @@ export function validateWorkflow(
             message: 'parallelRun 容器内缺少 loopEnd 终点节点（运行时所有任务都会报 parallel_task_not_reach_end）',
             fix: '在循环体末尾添加 loopEnd 节点并将最后一个循环体节点连向 loopEnd',
           });
+        } else {
+          const incomingSet = new Set(edges.map((e) => e.target));
+          for (const cn of childNodes) {
+            if (cn.flowNodeType === 'loopEnd' && !incomingSet.has(cn.nodeId)) {
+              issues.push({
+                code: 'parallel_loop_end_unreachable',
+                severity: 'error',
+                where: `${par.nodeId}.${cn.nodeId}`,
+                message: `parallelRun 内的 loopEnd 节点 "${cn.nodeId}" 没有任何入边，运行时所有任务必报 parallel_task_not_reach_end`,
+                fix: `将循环体最后一个处理节点连向 "${cn.nodeId}"`,
+              });
+            }
+          }
         }
       }
 

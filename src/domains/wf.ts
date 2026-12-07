@@ -475,6 +475,7 @@ export function registerWfDomain(): void {
             chatId: res.chatId,
             ...(res.rootCause ? { rootCause: res.rootCause } : {}),
             ...(res.failedNodes?.length ? { failedNodes: res.failedNodes } : {}),
+            ...(res.logCheck ? { logCheck: res.logCheck } : {}),
             unresolvedVars: res.unresolvedVars,
             answerPreview: res.answer.slice(0, 200),
             ...(res.uiCheck ? { uiCheck: res.uiCheck } : {}),
@@ -489,6 +490,8 @@ export function registerWfDomain(): void {
         elapsedMs: res.elapsedMs,
         unresolvedVars: 0,
         answerPreview: res.answer.slice(0, 200),
+        ...(res.failedNodes?.length ? { failedNodes: res.failedNodes } : {}),
+        ...(res.logCheck ? { logCheck: res.logCheck } : {}),
         ...(res.uiCheck ? { uiCheck: res.uiCheck } : {}),
       };
     },

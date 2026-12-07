@@ -773,8 +773,125 @@ describe('本轮 Bug 修复与 R2 新功能回归测试 (A21–A28 / R2)', () =>
       expect(r.ok).toBe(false);
       expect(r.rootCause).toBe('node_runtime_error');
       expect(r.failedNodes?.[0]?.nodeId).toBe('n_scan');
+      expect(r.logCheck?.failedCount).toBe(1);
+      expect(r.logCheck?.dataId).toBe('d_err_1');
       expect(r.hint).toContain('Input array length cannot be greater than 100');
       expect(r.next_command).toContain('d_err_1');
+    } finally {
+      server.stop(true);
+      fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
+
+  test('静默 log-check 全路径（HTTP 500 / 延迟落库重试 / 正常不触发 / autoLogCheck=false）与 loopEnd 无入边拦截', async () => {
+    // 1. parallelRun 内 loopEnd 无入边（复现 v_http2 漏连 n_page->n_sle）必须被离线 error 拦截
+    const vHttp2 = buildFromDsl({
+      nodes: [
+        { id: 'n_start', type: 'start' },
+        { id: 'n_mk', type: 'code', code: 'function main(){ return { items: ["0"] }; }', outputs: [{ key: 'items', valueType: 'arrayAny' }] },
+        { id: 'n_par', type: 'parallelRun', loopInputArray: 'n_mk:items' },
+        { id: 'n_ls', type: 'loopStart', parent: 'n_par' },
+        { id: 'n_page', type: 'http', parent: 'n_par', url: 'https://example.com' },
+        { id: 'n_le', type: 'loopEnd', parent: 'n_par', input: 'n_page:httpRawResponse' },
+      ],
+      edges: [
+        ['n_start', 'n_mk'],
+        ['n_mk', 'n_par'],
+        ['n_ls', 'n_page'],
+      ],
+    });
+    const vRes = validateWorkflow(vHttp2.nodes, vHttp2.edges);
+    expect(vRes.ok).toBe(false);
+    expect(vRes.issues.some((i) => i.code === 'parallel_loop_end_unreachable')).toBe(true);
+
+    // 2. HTTP 500 报错 + 服务端 getRecords_v2 首次为空、第二次命中（落库延迟重试）
+    let recCalls = 0;
+    let mode: 'ok' | 'http500' | 'empty' = 'http500';
+    const server = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === '/api/v1/chat/completions') {
+          if (mode === 'http500') return new Response('workflow boom', { status: 500 });
+          return Response.json({ choices: [{ message: { content: mode === 'ok' ? 'ok' : '' } }] });
+        }
+        if (url.pathname === '/api/core/app/detail') {
+          return Response.json({ code: 200, data: { publishedVersionId: 'v1' } });
+        }
+        if (url.pathname === '/api/core/chat/record/getRecords_v2') {
+          recCalls++;
+          // 模拟首次查询尚未落库，第 2 次重试成功拿到 dataId
+          return Response.json({ code: 200, data: { list: recCalls === 1 ? [] : [{ obj: 'AI', dataId: 'd_retry_ok' }] } });
+        }
+        if (url.pathname === '/api/core/chat/record/getResData') {
+          return Response.json({
+            code: 200,
+            data: [{ nodeId: 'n_scan', moduleName: '并行执行', moduleType: 'parallelRun', errorText: 'Input array length cannot be greater than 100' }],
+          });
+        }
+        return Response.json({ code: 200, data: {} });
+      },
+    });
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'fgpt-logchk-'));
+    try {
+      const client = new FastGPTClient(tmpHome);
+      client.saveConfig({ base: `http://127.0.0.1:${server.port}` });
+      fs.writeFileSync(path.join(tmpHome, 'cookies.json'), JSON.stringify({ fastgpt_token: 'mock-tok' }));
+
+      let caught: CliError | null = null;
+      try {
+        await executeAppOnce({
+          client,
+          accountHome: tmpHome,
+          accountName: 'test',
+          appId: 'app1',
+          question: 'go',
+          key: 'fastgpt-test-key',
+          autoUiCheck: false,
+        });
+      } catch (e) {
+        caught = e as CliError;
+      }
+      expect(caught).toBeInstanceOf(CliError);
+      expect(recCalls).toBe(2);
+      expect(caught?.message).toContain('Input array length cannot be greater than 100');
+      expect((caught?.details as any)?.failedNodes?.[0]?.type).toBe('parallelRun');
+      expect((caught?.details as any)?.logCheck?.dataId).toBe('d_retry_ok');
+
+      // 3. 正常返回不触发 logChecker；autoLogCheck=false 也不触发
+      let logCheckerCalls = 0;
+      mode = 'ok';
+      await executeAppOnce({
+        client,
+        accountHome: tmpHome,
+        accountName: 'test',
+        appId: 'app1',
+        question: 'go',
+        key: 'fastgpt-test-key',
+        autoUiCheck: false,
+        logChecker: async () => {
+          logCheckerCalls++;
+          return null;
+        },
+      });
+      expect(logCheckerCalls).toBe(0);
+
+      mode = 'empty';
+      await executeAppOnce({
+        client,
+        accountHome: tmpHome,
+        accountName: 'test',
+        appId: 'app1',
+        question: 'go',
+        key: 'fastgpt-test-key',
+        autoUiCheck: false,
+        autoLogCheck: false,
+        logChecker: async () => {
+          logCheckerCalls++;
+          return null;
+        },
+      });
+      expect(logCheckerCalls).toBe(0);
     } finally {
       server.stop(true);
       fs.rmSync(tmpHome, { recursive: true, force: true });
