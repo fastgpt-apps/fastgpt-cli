@@ -20,6 +20,18 @@ import { FastGPTClient } from '../infra/client.ts';
 import { DslVersionStore } from '../infra/dsl-store.ts';
 import { MODEL_ID_RE, ModelCatalogStore } from '../infra/model-catalog.ts';
 import { runUiCanvasCheck } from '../infra/ui-check.ts';
+import {
+  extractToolSetMeta,
+  fetchToolPreviewNode,
+  hydrateToolNodeFromPreview,
+  parseHeaderSecretFlags,
+  parseToolRef,
+  upsertHttpToolSet,
+  upsertMcpToolSet,
+  validateToolTestParams,
+  type HttpToolParamSpec,
+  type ToolAppDetail,
+} from '../infra/tools.ts';
 import { executeAppOnce, parseJsonVars } from './run.ts';
 
 interface LoadedWf {
@@ -226,14 +238,44 @@ export function registerWfDomain(): void {
         }
       }
 
-      // 在线校验 pluginModule 挂载的团队工具工作流（存在性 + 类型 + 必填入参未漏声明）
+      // 在线校验 pluginModule / toolSet / tool（工作流工具必填入参 + MCP/HTTP 工具集与子工具存在性）
       let toolsChecked = 0;
+      const toolPreviewCache = new Map<string, Record<string, unknown>>();
       if (!flags['no-tool-check']) {
         const toolProblems: Array<Record<string, unknown>> = [];
         const pluginDetailCache = new Map<string, AppDetailResp>();
         for (const n of loaded.nodes) {
-          if (n.flowNodeType !== 'pluginModule') continue;
           const pluginId = String((n as Record<string, unknown>).pluginId ?? '').trim();
+          if (n.flowNodeType === 'toolSet' || n.flowNodeType === 'tool') {
+            if (!pluginId) continue;
+            toolsChecked++;
+            try {
+              const preview = toolPreviewCache.get(pluginId) ?? (await fetchToolPreviewNode(client, pluginId));
+              toolPreviewCache.set(pluginId, preview);
+              if (n.flowNodeType === 'tool' && preview.flowNodeType === 'toolSet') {
+                toolProblems.push({
+                  nodeId: n.nodeId,
+                  pluginId,
+                  code: 'tool_node_type_mismatch',
+                  message: `节点 ${n.nodeId} 声明为单工具 "tool"，但 ${pluginId} 是整组工具集（toolSet）`,
+                  fix: `如需整组挂载请将节点 type 改为 "toolSet"；如需挂单个子工具，请运行 fastgpt wf tool inspect ${pluginId} 获取子工具 toolId`,
+                });
+              }
+            } catch (e) {
+              const parsedRef = parseToolRef(pluginId);
+              toolProblems.push({
+                nodeId: n.nodeId,
+                pluginId,
+                code: 'tool_not_found',
+                message: `挂载的工具 ${pluginId} 不存在、子工具名拼错或无权访问（${e instanceof Error ? e.message : String(e)}）`,
+                fix: MODEL_ID_RE.test(parsedRef.appId)
+                  ? `运行 fastgpt wf tool inspect ${parsedRef.appId} 查看有效子工具 ID`
+                  : '运行 fastgpt wf tool ls 查看当前实例可用工具列表',
+              });
+            }
+            continue;
+          }
+          if (n.flowNodeType !== 'pluginModule') continue;
           if (!pluginId || !MODEL_ID_RE.test(pluginId)) continue;
           toolsChecked++;
           let detail = pluginDetailCache.get(pluginId);
@@ -258,7 +300,7 @@ export function registerWfDomain(): void {
               code: 'plugin_wrong_type',
               actualType: detail.type,
               message: `节点 ${n.nodeId} 挂载的 ${pluginId}（${detail.name ?? ''}）类型为 "${detail.type}"，而非工具工作流 "plugin"`,
-              fix: '工具工作流需用 fastgpt wf push <file> --type plugin 创建（或改用 appModule 挂载普通应用）',
+              fix: '工具工作流需用 fastgpt wf push <file> --type plugin 创建；MCP/HTTP 工具集请使用 type="toolSet" 或 type="tool"',
             });
             continue;
           }
@@ -292,12 +334,16 @@ export function registerWfDomain(): void {
         }
         if (toolProblems.length > 0) {
           throw cliError('workflow_validate_failed', {
-            message: `发现 ${toolProblems.length} 处 pluginModule 工具契约错误`,
-            hint: '按 details.toolProblems 补齐 params 或检查工具工作流 appId（运行 fastgpt wf ls --type plugin 查看可用工具）',
-            nextCommand: 'fastgpt wf ls --type plugin',
+            message: `发现 ${toolProblems.length} 处工具挂载契约错误`,
+            hint: '按 details.toolProblems 修复工具 ID 或补齐 params（运行 fastgpt wf tool ls 查看可用工具）',
+            nextCommand: 'fastgpt wf tool ls',
             details: { toolProblems },
           });
         }
+      }
+
+      if (pipelineState && toolPreviewCache.size > 0) {
+        pipelineState.toolPreviews = toolPreviewCache;
       }
 
       return { ok: true, checkedNodes: loaded.nodes.length, modelsVerified: !flags['no-model-check'], toolsChecked };
@@ -348,6 +394,23 @@ export function registerWfDomain(): void {
         });
       }
       const loaded: LoadedWf = { ...rawLoaded, nodes: norm.nodes, edges: norm.edges };
+
+      // 落库前自动水合 toolSet / tool 节点（从服务端 getPreviewNode 补齐 toolConfig、inputs 与 outputs）
+      const cachedPreviews = (pipelineState?.toolPreviews as Map<string, Record<string, unknown>> | undefined) ?? new Map<string, Record<string, unknown>>();
+      for (let idx = 0; idx < loaded.nodes.length; idx++) {
+        const n = loaded.nodes[idx]!;
+        if (n.flowNodeType !== 'toolSet' && n.flowNodeType !== 'tool') continue;
+        const rec = n as Record<string, unknown>;
+        const pluginId = String(rec.pluginId ?? '').trim();
+        if (!pluginId) continue;
+        const needsHydrate = !rec.toolConfig || (n.flowNodeType === 'tool' && ((n.inputs ?? []).length === 0 || (n.outputs ?? []).length === 0));
+        if (!needsHydrate) continue;
+        const preview = cachedPreviews.get(pluginId) ?? (await fetchToolPreviewNode(client, pluginId).catch(() => null));
+        if (preview) {
+          cachedPreviews.set(pluginId, preview);
+          loaded.nodes[idx] = hydrateToolNodeFromPreview(n, preview).node;
+        }
+      }
 
       let appId = flags.app ?? (flags.shadow ? undefined : loaded.appId);
       let prevWf: { nodes: FlowNode[]; edges: FlowEdge[] } | null = null;
@@ -790,16 +853,26 @@ export function registerWfDomain(): void {
   });
 
   // ===== 工作流/应用资源管理 =====
-  const ALL_LIST_APP_TYPES = ['simple', 'advanced', 'plugin', 'toolSet', 'httpToolSet', 'mcpToolSet', 'folder'] as const;
+  const ALL_LIST_APP_TYPES = [
+    'simple',
+    'advanced',
+    'plugin',
+    'toolSet',
+    'httpToolSet',
+    'httpPlugin',
+    'mcpToolSet',
+    'folder',
+    'toolFolder',
+  ] as const;
 
   defineCommand({
     name: 'wf ls',
     domain: 'wf',
-    summary: '列出应用与工具工作流（支持 --type plugin / --all 跨目录递归与 --search 关键词筛选）',
+    summary: '列出应用与工具工作流（支持 --type plugin|toolSet|httpToolSet / --all 跨目录递归与 --search 关键词筛选）',
     flags: z.object({
-      all: z.boolean().default(false).describe('递归扫描所有文件夹内的应用'),
+      all: z.boolean().default(false).describe('递归扫描所有文件夹内的应用与工具'),
       search: z.string().optional().describe('名称子串搜索'),
-      type: z.enum(ALL_LIST_APP_TYPES).optional().describe('按类型过滤（工具工作流用 plugin）'),
+      type: z.enum(ALL_LIST_APP_TYPES).optional().describe('按类型过滤（工作流工具用 plugin，MCP 用 toolSet，HTTP 用 httpToolSet）'),
       limit: z.number().default(50).describe('最大返回条数'),
     }),
     examples: ['fastgpt wf ls', 'fastgpt wf ls --type plugin', 'fastgpt wf ls --all --search 合同'],
@@ -808,8 +881,8 @@ export function registerWfDomain(): void {
       const client = new FastGPTClient(acc.home);
       type AppRow = { _id: string; name: string; type: string; intro?: string; parentId?: string | null };
       const queryTypes: string[] = flags.type
-        ? flags.all && flags.type !== 'folder'
-          ? ['folder', flags.type]
+        ? flags.all && flags.type !== 'folder' && flags.type !== 'toolFolder'
+          ? ['folder', 'toolFolder', flags.type]
           : [flags.type]
         : [...ALL_LIST_APP_TYPES];
       const fetchLevel = async (parentId: string | null, searchKey?: string): Promise<AppRow[]> => {
@@ -847,7 +920,7 @@ export function registerWfDomain(): void {
           });
         }
       } else {
-        // 关键修复 N2：BFS 真正递归扫描所有 folder 内的应用（含路径与 plugin）
+        // 关键修复 N2：BFS 真正递归扫描所有 folder / toolFolder 内的应用与工具
         const queue: Array<{ parentId: string | null; prefix: string }> = [{ parentId: null, prefix: '' }];
         const visited = new Set<string>();
         while (queue.length > 0) {
@@ -857,7 +930,7 @@ export function registerWfDomain(): void {
             if (visited.has(a._id)) continue;
             visited.add(a._id);
             const fullPath = cur.prefix ? `${cur.prefix}/${a.name}` : a.name;
-            if (a.type === 'folder') {
+            if (a.type === 'folder' || a.type === 'toolFolder') {
               queue.push({ parentId: a._id, prefix: fullPath });
             }
             if (flags.type && a.type !== flags.type) continue;
@@ -1007,6 +1080,448 @@ export function registerWfDomain(): void {
         scheduledTriggerConfig: nextCron,
         versionName,
       };
+    },
+  });
+
+  // ===== 工具管理与三类工具统一单测：wf tool =====
+  defineCommand({
+    name: 'wf tool',
+    domain: 'wf',
+    summary: '管理工作流工具 / MCP 工具集 / HTTP 工具集，并支持三类工具统一单测（ls | inspect | create-mcp | create-http | test）',
+    positionals: [
+      { name: 'action', required: true, desc: 'ls | inspect | create-mcp | create-http | test' },
+      { name: 'target', required: false, desc: '工具集或工具 ID（支持 <appId>、<appId>/<tool>、mcp-<appId>/<tool>、http-<appId>/<tool>）' },
+    ],
+    flags: z.object({
+      app: z.string().optional().describe('更新已有 MCP/HTTP 工具集时传入 appId'),
+      name: z.string().optional().describe('新建或更新工具集名称'),
+      intro: z.string().optional().describe('工具集功能简介'),
+      type: z.enum(['plugin', 'toolSet', 'httpToolSet']).optional().describe('ls 时按类型筛选'),
+      search: z.string().optional().describe('ls 时按名称关键词筛选'),
+      all: z.boolean().default(false).describe('ls 时递归扫描所有工具文件夹'),
+      limit: z.number().default(50).describe('ls 最大返回条数'),
+      url: z.string().optional().describe('MCP Server URL（create-mcp）或 HTTP baseUrl（create-http）'),
+      header: z.array(z.string()).optional().describe('鉴权请求头 Key=Value，可重复传（如 Authorization=Bearer xxx）'),
+      'tools-file': z.string().optional().describe('create-mcp 离线传入 toolList JSON 文件（跳过远程 getTools）'),
+      file: z.string().optional().describe('create-http 读取手工定义的工具集 JSON 配置文件'),
+      'schema-url': z.string().optional().describe('create-http 从 OpenAPI URL 批量导入'),
+      'schema-file': z.string().optional().describe('create-http 从本地 OpenAPI JSON 批量导入'),
+      'custom-headers': z.string().optional().describe('create-http 附加自定义请求头 JSON 字符串'),
+      'tool-name': z.string().optional().describe('create-http 单工具快捷创建/更新的工具名'),
+      method: z.string().optional().describe('create-http 单工具 HTTP 方法（默认 get）'),
+      path: z.string().optional().describe('create-http 单工具请求路径（如 /api/calc）'),
+      desc: z.string().optional().describe('create-http 单工具功能说明'),
+      param: z
+        .array(z.string())
+        .optional()
+        .describe('create-http 单工具参数，格式 key[:valueType[:required[:desc]]]，可重复传'),
+      tool: z.string().optional().describe('test 时指定 MCP/HTTP 子工具名（单工具集可省略）'),
+      params: z.string().optional().describe('test 时的 JSON 入参对象（兼容 --vars）'),
+      vars: z.string().optional().describe('test 入参别名，同 --params'),
+      key: z.string().optional().describe('test 工作流工具时显式指定 OpenAPI Key'),
+      timeout: z.number().default(120).describe('test 超时秒数（默认 120s）'),
+    }),
+    examples: [
+      'fastgpt wf tool ls --all',
+      'fastgpt wf tool inspect <appId>',
+      'fastgpt wf tool create-mcp --name 高德 --url https://.../mcp',
+      'fastgpt wf tool create-http --name 业务接口 --file http-tools.json',
+      'fastgpt wf tool test <pluginId> --params \'{"a":7,"b":6}\'',
+      'fastgpt wf tool test mcp-<mcpId>/<toolName> --params \'{"city":"苏州"}\'',
+      'fastgpt wf tool test http-<httpId>/<toolName> --params \'{"x":3,"y":4}\'',
+    ],
+    async run({ args, flags, global }) {
+      const acc = resolveAccount(global.account);
+      const client = new FastGPTClient(acc.home);
+      const action = String(args.action);
+
+      // 1. 列出全部自定义工具（工作流工具 + MCP 工具集 + HTTP 工具集）
+      if (action === 'ls' || action === 'list') {
+        const TOOL_TYPES = ['plugin', 'toolSet', 'httpToolSet'] as const;
+        type Row = { _id: string; name: string; type: string; intro?: string; parentId?: string | null };
+        const wantTypes: string[] = flags.type ? [flags.type] : [...TOOL_TYPES];
+        const queryTypes: string[] = flags.all ? ['folder', 'toolFolder', ...wantTypes] : wantTypes;
+        const fetchLevel = async (parentId: string | null, searchKey?: string): Promise<Row[]> => {
+          const allRows: Row[] = [];
+          const pageSize = 100;
+          for (let offset = 0; offset < 1000; offset += pageSize) {
+            const raw = await client.post<Row[] | { list?: Row[]; total?: number }>('/api/core/app/listV2', {
+              parentId,
+              type: queryTypes,
+              pageSize,
+              offset,
+              ...(searchKey ? { searchKey } : {}),
+            });
+            const batch = Array.isArray(raw) ? raw : raw?.list ?? [];
+            allRows.push(...batch);
+            if (batch.length < pageSize) break;
+            if (!Array.isArray(raw) && typeof raw?.total === 'number' && allRows.length >= raw.total) break;
+          }
+          return allRows;
+        };
+        const toKind = (t: string) => (t === 'plugin' ? 'workflow' : t === 'toolSet' ? 'mcp' : t === 'httpToolSet' ? 'http' : t);
+        const collected: Array<{ id: string; name: string; kind: string; type: string; intro?: string; path: string }> = [];
+        if (!flags.all) {
+          for (const a of await fetchLevel(null, flags.search)) {
+            if (!wantTypes.includes(a.type)) continue;
+            collected.push({
+              id: a._id,
+              name: a.name,
+              kind: toKind(a.type),
+              type: a.type,
+              ...(a.intro ? { intro: a.intro } : {}),
+              path: a.name,
+            });
+          }
+        } else {
+          const queue: Array<{ parentId: string | null; prefix: string }> = [{ parentId: null, prefix: '' }];
+          const visited = new Set<string>();
+          while (queue.length > 0) {
+            const cur = queue.shift()!;
+            for (const a of await fetchLevel(cur.parentId)) {
+              if (visited.has(a._id)) continue;
+              visited.add(a._id);
+              const fullPath = cur.prefix ? `${cur.prefix}/${a.name}` : a.name;
+              if (a.type === 'folder' || a.type === 'toolFolder') {
+                queue.push({ parentId: a._id, prefix: fullPath });
+              }
+              if (!wantTypes.includes(a.type)) continue;
+              if (flags.search && !fullPath.toLowerCase().includes(flags.search.toLowerCase())) continue;
+              collected.push({
+                id: a._id,
+                name: a.name,
+                kind: toKind(a.type),
+                type: a.type,
+                ...(a.intro ? { intro: a.intro } : {}),
+                path: fullPath,
+              });
+            }
+          }
+        }
+        const sliced = collected.slice(0, flags.limit);
+        return { ok: true, total: collected.length, hasMore: collected.length > sliced.length, tools: sliced };
+      }
+
+      // 2. 查看工具/工具集契约与挂载片段
+      if (action === 'inspect' || action === 'get' || action === 'children') {
+        const rawTarget = String(args.target ?? flags.app ?? '').trim();
+        if (!rawTarget) {
+          throw cliError('missing_argument', { message: '用法：fastgpt wf tool inspect <appId>' });
+        }
+        const ref = parseToolRef(rawTarget);
+        const detail = await client.get<ToolAppDetail>(`/api/core/app/detail?appId=${encodeURIComponent(ref.appId)}`);
+        const meta = extractToolSetMeta(detail);
+        if (meta.kind === 'workflow') {
+          return {
+            ok: true,
+            appId: meta.appId,
+            name: meta.name,
+            intro: meta.intro,
+            kind: 'workflow',
+            appType: meta.appType,
+            params: meta.params ?? [],
+            outputs: meta.outputs ?? [],
+            mountDsl: {
+              id: `n_${meta.name.replace(/[^\w]/g, '_') || 'plugin'}`,
+              type: 'pluginModule',
+              name: meta.name,
+              intro: meta.intro || meta.name,
+              appId: meta.appId,
+              params: (meta.params ?? []).map((p) => ({
+                key: p.key,
+                valueType: p.valueType,
+                required: p.required,
+                desc: p.label || p.description || p.key,
+              })),
+              outputs: (meta.outputs ?? []).length
+                ? meta.outputs
+                : [{ key: 'result', valueType: 'string', label: '结果' }],
+            },
+            testCommand: `fastgpt wf tool test ${meta.appId} --params '${JSON.stringify(
+              Object.fromEntries((meta.params ?? []).map((p) => [p.key, p.valueType === 'number' ? 1 : 'test'])),
+            )}'`,
+          };
+        }
+        if (meta.kind === 'mcp' || meta.kind === 'http') {
+          const allTools = meta.tools ?? [];
+          const filtered = ref.toolName ? allTools.filter((t) => t.name === ref.toolName) : allTools;
+          return {
+            ok: true,
+            appId: meta.appId,
+            name: meta.name,
+            intro: meta.intro,
+            kind: meta.kind,
+            appType: meta.appType,
+            ...(meta.url !== undefined ? { url: meta.url } : {}),
+            ...(meta.baseUrl !== undefined ? { baseUrl: meta.baseUrl } : {}),
+            ...(meta.createType ? { createType: meta.createType } : {}),
+            hasHeaderSecret: Boolean(meta.hasHeaderSecret),
+            toolCount: filtered.length,
+            tools: filtered.map(({ rawTool: _r, ...rest }) => rest),
+            mountSetDsl: { id: `n_${meta.kind}_set`, type: 'toolSet', name: meta.name, appId: meta.appId },
+            ...(filtered[0]
+              ? {
+                  mountSingleDsl: {
+                    id: `n_${filtered[0].name.replace(/[^\w]/g, '_')}`,
+                    type: 'tool',
+                    name: filtered[0].name,
+                    appId: filtered[0].toolId,
+                  },
+                  testCommand: `fastgpt wf tool test ${filtered[0].toolId} --params '${JSON.stringify(
+                    Object.fromEntries(filtered[0].required.map((k) => [k, 'test'])),
+                  )}'`,
+                }
+              : {}),
+          };
+        }
+        return {
+          ok: true,
+          appId: meta.appId,
+          name: meta.name,
+          kind: 'other',
+          appType: meta.appType,
+          hint: '该应用不是工作流工具（plugin）、MCP 工具集（toolSet）或 HTTP 工具集（httpToolSet）',
+        };
+      }
+
+      // 3. 创建或更新 MCP 工具集
+      if (action === 'create-mcp' || action === 'update-mcp' || action === 'sync-mcp') {
+        const headerSecret = parseHeaderSecretFlags(flags.header);
+        const targetAppId = flags.app ?? (args.target ? parseToolRef(String(args.target)).appId : undefined);
+        const res = await upsertMcpToolSet(client, {
+          appId: targetAppId,
+          name: flags.name,
+          intro: flags.intro,
+          url: flags.url,
+          headerSecret,
+          toolsFile: flags['tools-file'],
+        });
+        return {
+          ok: true,
+          kind: 'mcp',
+          ...res,
+          next: res.tools[0]
+            ? `fastgpt wf tool test ${res.tools[0].toolId} --params '{}'`
+            : `fastgpt wf tool inspect ${res.appId}`,
+        };
+      }
+
+      // 4. 创建或更新 HTTP 工具集
+      if (action === 'create-http' || action === 'update-http') {
+        const headerSecret = parseHeaderSecretFlags(flags.header);
+        const targetAppId = flags.app ?? (args.target ? parseToolRef(String(args.target)).appId : undefined);
+        let singleTool;
+        if (flags['tool-name'] || flags.path) {
+          const parsedParams: HttpToolParamSpec[] = (flags.param ?? []).map((raw) => {
+            const parts = raw.split(':');
+            const key = (parts[0] ?? '').trim();
+            if (!key) throw cliError('bad_usage', { message: `无效的 --param：${raw}` });
+            const valueType = (parts[1] ?? 'string').trim() || 'string';
+            const reqStr = (parts[2] ?? 'true').trim().toLowerCase();
+            const required = reqStr !== 'false' && reqStr !== '0' && reqStr !== 'optional';
+            const desc = parts.slice(3).join(':').trim() || key;
+            return { key, valueType, required, desc };
+          });
+          singleTool = {
+            name: flags['tool-name'] || String(flags.path || 'tool').replace(/[^a-zA-Z0-9_]+/g, '_').replace(/^_|_$/g, '') || 'http_tool',
+            description: flags.desc || flags['tool-name'] || flags.path || 'HTTP 工具',
+            path: flags.path || '/',
+            method: flags.method || 'get',
+            params: parsedParams,
+          };
+        }
+        const res = await upsertHttpToolSet(client, {
+          appId: targetAppId,
+          name: flags.name,
+          intro: flags.intro,
+          baseUrl: flags.url,
+          headerSecret,
+          customHeaders: flags['custom-headers'],
+          schemaUrl: flags['schema-url'],
+          schemaFile: flags['schema-file'],
+          specFile: flags.file,
+          singleTool,
+        });
+        return {
+          ok: true,
+          kind: 'http',
+          ...res,
+          next: res.tools[0]
+            ? `fastgpt wf tool test ${res.tools[0].toolId} --params '{}'`
+            : `fastgpt wf tool inspect ${res.appId}`,
+        };
+      }
+
+      // 5. 三类工具统一单测（工作流 plugin / MCP toolSet / HTTP httpToolSet）
+      if (action === 'test' || action === 'run') {
+        const rawTarget = String(args.target ?? flags.app ?? '').trim();
+        if (!rawTarget) {
+          throw cliError('missing_argument', {
+            message: '用法：fastgpt wf tool test <appId|mcp-id/tool|http-id/tool> [--tool <name>] [--params \'{"k":"v"}\']',
+          });
+        }
+        const ref = parseToolRef(rawTarget);
+        const testParams = parseJsonVars(flags.params ?? flags.vars) ?? {};
+        const detail = await client.get<ToolAppDetail>(`/api/core/app/detail?appId=${encodeURIComponent(ref.appId)}`);
+        const meta = extractToolSetMeta(detail);
+        const t0 = Date.now();
+
+        if (meta.kind === 'workflow') {
+          const reqKeys = (meta.params ?? []).filter((p) => p.required).map((p) => p.key);
+          validateToolTestParams(meta.name || meta.appId, reqKeys, testParams);
+          const res = await executeAppOnce({
+            client,
+            accountHome: acc.home,
+            accountName: acc.name,
+            appId: meta.appId,
+            question: '',
+            variables: testParams,
+            key: flags.key,
+            expectPlugin: true,
+            timeoutSec: flags.timeout,
+          });
+          if (!res.ok) {
+            throw cliError('workflow_validate_failed', {
+              message: `工作流工具「${meta.name}」单测失败：${res.hint || (res.failedNodes?.[0] ? `${res.failedNodes[0].name}: ${res.failedNodes[0].error}` : '返回为空')}`,
+              details: {
+                kind: 'workflow',
+                appId: meta.appId,
+                chatId: res.chatId,
+                ...(res.failedNodes?.length ? { failedNodes: res.failedNodes } : {}),
+                ...(res.logCheck ? { logCheck: res.logCheck } : {}),
+                ...(res.uiCheck ? { uiCheck: res.uiCheck } : {}),
+              },
+              nextCommand: res.next_command ?? `fastgpt run trace ${meta.appId} ${res.chatId}`,
+            });
+          }
+          return {
+            ok: true,
+            kind: 'workflow',
+            appId: meta.appId,
+            name: meta.name,
+            chatId: res.chatId,
+            elapsedMs: res.elapsedMs,
+            output: res.pluginOutput ?? res.answer,
+            ...(res.pluginOutput ? { pluginOutput: res.pluginOutput } : {}),
+          };
+        }
+
+        if (meta.kind === 'mcp') {
+          const tools = meta.tools ?? [];
+          const toolName = flags.tool ?? ref.toolName ?? (tools.length === 1 ? tools[0]!.name : undefined);
+          if (!toolName) {
+            throw cliError('missing_argument', {
+              message: `MCP 工具集「${meta.name}」包含 ${tools.length} 个子工具，请通过 --tool <name> 或 ${meta.appId}/<name> 指定要单测的工具`,
+              details: { availableTools: tools.map((t) => t.name) },
+              nextCommand: `fastgpt wf tool inspect ${meta.appId}`,
+            });
+          }
+          const matched = tools.find((t) => t.name === toolName);
+          if (!matched) {
+            throw cliError('bad_usage', {
+              message: `MCP 工具集「${meta.name}」中不存在工具 "${toolName}"`,
+              details: { availableTools: tools.map((t) => t.name) },
+              nextCommand: `fastgpt wf tool inspect ${meta.appId}`,
+            });
+          }
+          validateToolTestParams(toolName, matched.required, testParams);
+          const output = await client.post<unknown>(
+            '/api/core/app/mcpTools/runTool',
+            {
+              url: meta.url,
+              headerSecret: meta.headerSecret ?? {},
+              toolName,
+              params: testParams,
+            },
+            { timeoutMs: flags.timeout * 1000, retries: 0 },
+          );
+          return {
+            ok: true,
+            kind: 'mcp',
+            appId: meta.appId,
+            name: meta.name,
+            toolName,
+            toolId: matched.toolId,
+            elapsedMs: Date.now() - t0,
+            output,
+          };
+        }
+
+        if (meta.kind === 'http') {
+          const tools = meta.tools ?? [];
+          const toolName = flags.tool ?? ref.toolName ?? (tools.length === 1 ? tools[0]!.name : undefined);
+          if (!toolName) {
+            throw cliError('missing_argument', {
+              message: `HTTP 工具集「${meta.name}」包含 ${tools.length} 个子工具，请通过 --tool <name> 或 ${meta.appId}/<name> 指定要单测的工具`,
+              details: { availableTools: tools.map((t) => t.name) },
+              nextCommand: `fastgpt wf tool inspect ${meta.appId}`,
+            });
+          }
+          const matched = tools.find((t) => t.name === toolName);
+          if (!matched) {
+            throw cliError('bad_usage', {
+              message: `HTTP 工具集「${meta.name}」中不存在工具 "${toolName}"`,
+              details: { availableTools: tools.map((t) => t.name) },
+              nextCommand: `fastgpt wf tool inspect ${meta.appId}`,
+            });
+          }
+          validateToolTestParams(toolName, matched.required, testParams);
+          const rawItem = (matched.rawTool ?? {}) as Record<string, unknown>;
+          let parsedCustomHeaders: Record<string, string> = {};
+          if (meta.customHeaders && typeof meta.customHeaders === 'string') {
+            try {
+              const obj = JSON.parse(meta.customHeaders);
+              if (obj && typeof obj === 'object' && !Array.isArray(obj)) {
+                parsedCustomHeaders = obj as Record<string, string>;
+              }
+            } catch {
+              /* ignore malformed customHeaders */
+            }
+          } else if (meta.customHeaders && typeof meta.customHeaders === 'object') {
+            parsedCustomHeaders = meta.customHeaders as Record<string, string>;
+          }
+          const output = await client.post<unknown>(
+            '/api/core/app/httpTools/runTool',
+            {
+              apiSchemaStr: meta.apiSchemaStr ?? '',
+              baseUrl: meta.baseUrl ?? '',
+              params: testParams,
+              headerSecret: (rawItem.headerSecret as Record<string, unknown> | undefined) ?? meta.headerSecret ?? {},
+              toolPath: matched.path ?? '',
+              method: matched.method ?? 'get',
+              customHeaders: parsedCustomHeaders,
+              ...(rawItem.staticParams ? { staticParams: rawItem.staticParams } : {}),
+              ...(rawItem.staticHeaders ? { staticHeaders: rawItem.staticHeaders } : {}),
+              ...(rawItem.staticBody ? { staticBody: rawItem.staticBody } : {}),
+            },
+            { timeoutMs: flags.timeout * 1000, retries: 0 },
+          );
+          return {
+            ok: true,
+            kind: 'http',
+            appId: meta.appId,
+            name: meta.name,
+            toolName,
+            toolId: matched.toolId,
+            method: matched.method,
+            path: matched.path,
+            elapsedMs: Date.now() - t0,
+            output,
+          };
+        }
+
+        throw cliError('bad_usage', {
+          message: `应用 ${meta.appId}（${meta.name}）类型为 "${meta.appType}"，不支持作为工具单测`,
+          hint: 'wf tool test 支持 plugin（工作流工具）、toolSet（MCP 工具集）、httpToolSet（HTTP 工具集）；普通工作流请用 fastgpt wf test',
+          nextCommand: `fastgpt wf test ${meta.appId}`,
+        });
+      }
+
+      throw cliError('bad_usage', {
+        message: `未知操作：wf tool ${action}`,
+        hint: '可用操作：ls | inspect | create-mcp | create-http | test',
+        nextCommand: 'fastgpt describe wf tool',
+      });
     },
   });
 

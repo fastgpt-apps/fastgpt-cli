@@ -10,6 +10,17 @@ import { coerceTagValue, parseTagPairs, resolveTagPayload, type DatasetTagMeta }
 import { appendJsonl, loadBatchTasks, loadCompletedIds, runConcurrentBatch } from '../src/infra/batch.ts';
 import { FastGPTClient, isTransientNetworkError } from '../src/infra/client.ts';
 import { evaluateCanvasNodeSnapshot } from '../src/infra/ui-check.ts';
+import {
+  buildHttpToolItem,
+  extractToolSetMeta,
+  hydrateToolNodeFromPreview,
+  parseHeaderSecretFlags,
+  parseOpenApiToHttpTools,
+  parseToolRef,
+  upsertHttpToolSet,
+  upsertMcpToolSet,
+  validateToolTestParams,
+} from '../src/infra/tools.ts';
 import { CliError } from '../src/core/errors.ts';
 
 describe('实测报告全量回归测试 (A1–A20)', () => {
@@ -1106,5 +1117,181 @@ describe('本轮 Bug 修复与 R2 新功能回归测试 (A21–A28 / R2)', () =>
     });
     expect(directPlug.nodes[1]?.inputs[1]?.selectedType).toBe('reference');
     expect(validateWorkflow(directPlug.nodes, directPlug.edges).ok).toBe(true);
+  });
+
+  test('MCP / HTTP 工具集基础设施：引用解析、headerSecret、OpenAPI 解析、预览水合与创建更新闭环', async () => {
+    // 1. parseToolRef 支持 4 种写法
+    const id24 = '6ac9bdb6b7a0d752ba65beec';
+    expect(parseToolRef(id24)).toEqual({ raw: id24, appId: id24 });
+    expect(parseToolRef(`${id24}/maps_weather`)).toEqual({ raw: `${id24}/maps_weather`, appId: id24, toolName: 'maps_weather' });
+    expect(parseToolRef(`mcp-${id24}/maps_weather`)).toEqual({
+      raw: `mcp-${id24}/maps_weather`,
+      prefix: 'mcp',
+      appId: id24,
+      toolName: 'maps_weather',
+    });
+    expect(parseToolRef(`http-${id24}/calc_mul`)).toEqual({
+      raw: `http-${id24}/calc_mul`,
+      prefix: 'http',
+      appId: id24,
+      toolName: 'calc_mul',
+    });
+
+    // 2. parseHeaderSecretFlags 对齐 FastGPT 4.18 store 格式
+    expect(parseHeaderSecretFlags(['Authorization=Bearer tok123'])).toEqual({
+      Bearer: { value: 'tok123', secret: '' },
+    });
+    expect(parseHeaderSecretFlags(['X-API-Key=k999'])).toEqual({
+      'X-API-Key': { value: 'k999', secret: '' },
+    });
+
+    // 3. buildHttpToolItem + parseOpenApiToHttpTools
+    const item = buildHttpToolItem({
+      name: 'calc_mul',
+      desc: '两数相乘',
+      method: 'POST',
+      path: '/calc',
+      params: [
+        { key: 'a', valueType: 'number', required: true, desc: '数字A' },
+        { key: 'b', valueType: 'number', required: false, desc: '数字B' },
+      ],
+    });
+    expect(item.method).toBe('post');
+    expect((item.inputSchema as any).required).toEqual(['a']);
+    expect((item.inputSchema as any).properties.a['x-tool-description']).toBe('数字A');
+
+    const parsedOpenApi = parseOpenApiToHttpTools({
+      openapi: '3.0.0',
+      servers: [{ url: 'https://api.example.com/' }],
+      paths: {
+        '/orders/{id}': {
+          post: {
+            operationId: 'updateOrder',
+            summary: '更新订单',
+            parameters: [{ name: 'id', in: 'path', required: true, schema: { type: 'string' }, description: '订单号' }],
+            requestBody: {
+              content: {
+                'application/json': {
+                  schema: {
+                    type: 'object',
+                    required: ['status'],
+                    properties: { status: { type: 'string', description: '状态' } },
+                  },
+                },
+              },
+            },
+          },
+        },
+      },
+    });
+    expect(parsedOpenApi.baseUrl).toBe('https://api.example.com');
+    expect(parsedOpenApi.toolList).toHaveLength(1);
+    expect(parsedOpenApi.toolList[0]?.name).toBe('updateOrder');
+    expect((parsedOpenApi.toolList[0]?.inputSchema as any).required).toEqual(['id', 'status']);
+
+    // 4. extractToolSetMeta 识别 MCP / HTTP / 工作流三类
+    const mcpMeta = extractToolSetMeta({
+      _id: id24,
+      name: '高德地图',
+      type: 'toolSet',
+      modules: [
+        {
+          nodeId: 'n1',
+          name: '高德地图',
+          flowNodeType: 'toolSet',
+          position: { x: 0, y: 0 },
+          inputs: [],
+          outputs: [],
+          toolConfig: {
+            mcpToolSet: {
+              url: 'https://mcp.example.com/mcp',
+              toolList: [{ name: 'maps_weather', description: '查天气', inputSchema: { type: 'object', required: ['city'], properties: {} } }],
+            },
+          },
+        },
+      ],
+    });
+    expect(mcpMeta.kind).toBe('mcp');
+    expect(mcpMeta.tools?.[0]?.toolId).toBe(`mcp-${id24}/maps_weather`);
+    expect(mcpMeta.tools?.[0]?.required).toEqual(['city']);
+
+    // 5. hydrateToolNodeFromPreview 自动水合 toolConfig/inputs/outputs，且不破坏用户自定义 nodeId/name
+    const bareTool = buildFromDsl({
+      nodes: [{ id: 'my_tool', type: 'tool', name: '天气查询', appId: `mcp-${id24}/maps_weather` }],
+      edges: [],
+    }).nodes[0]!;
+    const hydrated = hydrateToolNodeFromPreview(bareTool, {
+      id: 'random_preview_id',
+      flowNodeType: 'tool',
+      avatar: 'core/app/type/mcpToolsFill',
+      toolConfig: { mcpTool: { toolId: `mcp-${id24}/maps_weather` } },
+      inputs: [{ key: 'city', valueType: 'string', selectedType: 'agentGenerated', required: true }],
+      outputs: [{ id: 'system_rawResponse', key: 'system_rawResponse', valueType: 'any', type: 'static' }],
+    });
+    expect(hydrated.node.nodeId).toBe('my_tool');
+    expect(hydrated.node.name).toBe('天气查询');
+    expect((hydrated.node as any).id).toBeUndefined();
+    expect((hydrated.node as any).toolConfig?.mcpTool?.toolId).toBe(`mcp-${id24}/maps_weather`);
+    expect(hydrated.node.inputs.map((i) => i.key)).toEqual(['city']);
+    expect(hydrated.node.outputs.map((o) => o.key)).toEqual(['system_rawResponse']);
+
+    // 6. validateToolTestParams 缺必填入参精准报错
+    expect(() => validateToolTestParams('maps_weather', ['city'], {})).toThrow(CliError);
+    expect(() => validateToolTestParams('maps_weather', ['city'], { city: '苏州' })).not.toThrow();
+
+    // 7. upsertMcpToolSet + upsertHttpToolSet 真实 API 编排闭环测试
+    const calls: string[] = [];
+    const server = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        const url = new URL(req.url);
+        calls.push(`${req.method} ${url.pathname}`);
+        if (url.pathname === '/api/core/app/mcpTools/getTools') {
+          return Response.json({
+            code: 200,
+            data: [{ name: 'calc_sum', description: '求和', inputSchema: { type: 'object', required: ['x'], properties: {} } }],
+          });
+        }
+        if (url.pathname === '/api/core/app/mcpTools/create') {
+          return Response.json({ code: 200, data: '6b1668000000000000000001' });
+        }
+        if (url.pathname === '/api/core/app/httpTools/create') {
+          return Response.json({ code: 200, data: '6b1668000000000000000002' });
+        }
+        if (url.pathname === '/api/core/app/httpTools/update') {
+          return Response.json({ code: 200, data: null });
+        }
+        return Response.json({ code: 200, data: {} });
+      },
+    });
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'fgpt-tools-mock-'));
+    try {
+      const client = new FastGPTClient(tmpHome);
+      client.saveConfig({ base: `http://127.0.0.1:${server.port}` });
+      fs.writeFileSync(path.join(tmpHome, 'cookies.json'), JSON.stringify({ fastgpt_token: 'mock' }));
+
+      const rMcp = await upsertMcpToolSet(client, { name: 'mock-mcp', url: 'https://mcp.local/mcp' });
+      expect(rMcp.action).toBe('created');
+      expect(rMcp.appId).toBe('6b1668000000000000000001');
+      expect(rMcp.tools[0]?.toolId).toBe('mcp-6b1668000000000000000001/calc_sum');
+
+      const rHttp = await upsertHttpToolSet(client, {
+        name: 'mock-http',
+        baseUrl: 'https://api.local',
+        singleTool: { name: 'calc', path: '/calc', method: 'get', params: [{ key: 'a', valueType: 'number' }] },
+      });
+      expect(rHttp.action).toBe('created');
+      expect(rHttp.appId).toBe('6b1668000000000000000002');
+      expect(rHttp.tools[0]?.toolId).toBe('http-6b1668000000000000000002/calc');
+      expect(calls).toEqual([
+        'POST /api/core/app/mcpTools/getTools',
+        'POST /api/core/app/mcpTools/create',
+        'POST /api/core/app/httpTools/create',
+        'PUT /api/core/app/httpTools/update',
+      ]);
+    } finally {
+      server.stop(true);
+      fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
   });
 });

@@ -1,0 +1,17 @@
+{
+  "name": "示例 HTTP 工具集",
+  "intro": "手工定义 HTTP 工具集示例（fastgpt wf tool create-http --file examples/http-tools.json）",
+  "baseUrl": "https://api.example.com",
+  "tools": [
+    {
+      "name": "calc_mul",
+      "description": "计算两个数字的乘积",
+      "method": "get",
+      "path": "/calc",
+      "params": [
+        { "key": "a", "valueType": "number", "required": true, "desc": "第一个数字" },
+        { "key": "b", "valueType": "number", "required": true, "desc": "第二个数字" }
+      ]
+    }
+  ]
+}

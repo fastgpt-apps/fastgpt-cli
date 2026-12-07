@@ -886,10 +886,24 @@ defineNode({
   },
 });
 
-for (const [type, flowNodeType, label, desc, defaultAvatar] of [
-  ['appModule', 'appModule', '应用调用', '调用团队内其他应用（需 appId）', 'core/app/type/workflowFill'],
-  ['tool', 'tool', '系统工具', '调用单个内置/团队工具（需 appId）', 'core/workflow/template/tool'],
-  ['toolSet', 'toolSet', '工具集', '挂载整组工具集（需 appId）', 'core/workflow/template/toolSet'],
+for (const [type, flowNodeType, label, desc, defaultAvatar, exampleAppId] of [
+  ['appModule', 'appModule', '应用调用', '调用团队内其他工作流应用（需 appId）', 'core/app/type/workflowFill', '<appId>'],
+  [
+    'tool',
+    'tool',
+    '单个工具',
+    '挂载单个 MCP/HTTP 子工具或系统工具（如 mcp-<appId>/<toolName>、http-<appId>/<toolName>，wf push 自动水合 toolConfig 与入参）',
+    'core/workflow/template/tool',
+    'mcp-<toolSetAppId>/<toolName>',
+  ],
+  [
+    'toolSet',
+    'toolSet',
+    '工具集',
+    '整组挂载 MCP 工具集（toolSet）或 HTTP 工具集（httpToolSet）（填 appId，wf push 自动水合 toolConfig）',
+    'core/workflow/template/toolSet',
+    '<toolSetAppId>',
+  ],
 ] as const) {
   defineNode({
     type,
@@ -898,13 +912,14 @@ for (const [type, flowNodeType, label, desc, defaultAvatar] of [
     summary: desc,
     requiredFields: ['appId'],
     optionalFields: {
-      params: 'Array<{key,valueType?,required?,toolDescription?,value?}>',
-      outputs: 'Array<{key,valueType?,label?}>',
+      params: 'Array<{key,valueType?,required?,toolDescription?,value?}>（留空时 wf push 自动从服务端同步）',
+      outputs: 'Array<{key,valueType?,label?}>（留空时 wf push 自动从服务端同步）',
+      toolConfig: 'object（可选，未提供时 wf push 自动调用 getPreviewNode 水合）',
       version: 'string',
     },
     refFields: [],
-    outputs: ['<pluginOutput.key>'],
-    example: { id: `n_${type}`, type, appId: '<appId>' },
+    outputs: type === 'tool' ? ['system_rawResponse', 'system_error_text'] : ['<pluginOutput.key>'],
+    example: { id: `n_${type}`, type, appId: exampleAppId },
     build: (id, o) => {
       const appId = String(o.appId ?? o.pluginId ?? '').trim();
       if (!appId) throw cliError('bad_usage', { message: `${type} 需要 appId` });
@@ -929,9 +944,9 @@ for (const [type, flowNodeType, label, desc, defaultAvatar] of [
           version: String(o.version ?? ''),
           isLatestVersion: !o.version,
           pluginId: appId,
-          isTool: true,
-          showStatus: false,
+          showStatus: type === 'tool' || type === 'toolSet',
           catchError: Boolean(o.catchError ?? false),
+          ...(o.toolConfig && typeof o.toolConfig === 'object' ? { toolConfig: o.toolConfig } : {}),
         },
       );
     },

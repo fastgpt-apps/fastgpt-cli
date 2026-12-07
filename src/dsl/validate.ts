@@ -892,7 +892,7 @@ export function stripUiNoise(nodes: FlowNode[]): Array<Record<string, unknown>> 
 
 /** 服务端落库必然剥离的无害纯展示元字段（不判 data_loss） */
 const BENIGN_NODE_FIELDS = new Set([
-  'showSourceHandle', 'showTargetHandle', 'forbidDelete', 'unique',
+  'showSourceHandle', 'showTargetHandle', 'forbidDelete', 'unique', 'isTool',
   'templateType', 'showStatus', 'colorSchema', 'intro', 'toolDescription', 'isFolder', 'version',
 ]);
 const BENIGN_INPUT_FIELDS = new Set(['id', 'maxLen', 'min', 'max', 'placeholder', 'description']);

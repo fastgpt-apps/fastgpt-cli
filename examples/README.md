@@ -63,6 +63,30 @@ fastgpt wf ship examples/dsl-tool-workflow.json --shadow -q "请用工具计算 
 
 > **工具挂载边铁律**：`toolCall`（`tools`）挂载 `pluginModule` / `toolParams` / `tool` / `toolSet` / `stopTool` 时，简写边必须写三元组 `["n_tc", "n_tool", "selectedTools"]`（原生边 `sourceHandle` 与 `targetHandle` 均为 `"selectedTools"`）。
 
+## `http-tools.json`（MCP / HTTP 工具集管理与三类工具统一单测）
+
+```bash
+# 查看全部自定义工具（工作流工具 / MCP 工具集 / HTTP 工具集）
+fastgpt wf tool ls --all
+
+# 创建或同步 MCP 工具集（自动从远程拉取 toolList）
+fastgpt wf tool create-mcp --name 高德地图 --url https://.../mcp
+
+# 创建 HTTP 工具集（支持手工 JSON / OpenAPI URL / 命令行单工具快捷创建）
+fastgpt wf tool create-http --file examples/http-tools.json
+fastgpt wf tool create-http --name 业务API --schema-url https://api.example.com/openapi.json
+
+# 查看工具契约与可直接粘贴的挂载 DSL
+fastgpt wf tool inspect <appId>
+
+# 三类工具统一单测（自动识别工作流 plugin / MCP toolSet / HTTP httpToolSet）
+fastgpt wf tool test <pluginAppId> --params '{"a":7,"b":6}'
+fastgpt wf tool test mcp-<mcpAppId>/<toolName> --params '{"city":"苏州"}'
+fastgpt wf tool test http-<httpAppId>/<toolName> --params '{"a":7,"b":8}'
+```
+
+> 挂载 MCP/HTTP 工具到主工作流时，DSL 只需写 `{ "id": "n_set", "type": "toolSet", "appId": "<id>" }` 或 `{ "id": "n_sub", "type": "tool", "appId": "mcp-<id>/<name>" }`，`wf push` 会自动调用服务端预览接口水合 `toolConfig`、入参和输出。
+
 ## 关于 `modelId`
 
 `modelId` 是 24 位十六进制 ObjectId，不是模型名称。获取当前实例真实可用 `modelId`：

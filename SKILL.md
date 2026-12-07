@@ -6,22 +6,23 @@
 
 - `fastgpt status` — 检查账号、登录态、DSL 版本与下一步 `next`
 - `fastgpt help [domain]` — 域路由（`env` / `wf` / `kb` / `run` / `iam`）
-- `fastgpt describe <cmd>` — 命令与主管道参数 Schema 及 Stage 清单
+- `fastgpt describe <cmd>` — 命令/主管道参数 Schema 与 Stage 清单
 - `fastgpt schema [nodeType]` — 36 个节点字段、引用与示例
 
-## 2. 两大主管道（支持 `--until` / `--skip` / `--only`）
+## 2. 两大主管道与工具管理（支持 `--until` / `--skip` / `--only`）
 
 1. **工作流交付**：`fastgpt wf ship <file|-> [--app <id> | --shadow] [--type plugin --intro "…"]`
-   - `wf lint` → `wf check`（含 `pluginModule` 在线入参校验）→ `wf push`（支持 `--cron`/`--type plugin`）→ `wf diff` → `wf test` → `wf ui`
-   - 工具工作流：`pluginInput→…→pluginOutput` 自动建为 `plugin`；挂载用 `["n_tc","n_tool","selectedTools"]`；`wf ls --type plugin` 查列表
+   - `wf lint` → `wf check`（验 `modelId` + 工具契约）→ `wf push`（自动水合 `toolSet`/`tool`）→ `wf diff` → `wf test` → `wf ui`
+   - **三类工具管理与单测**：`fastgpt wf tool ls|inspect|create-mcp|create-http|test`
+     - 工作流工具：`pluginInput→…→pluginOutput` 自动建 `plugin`；挂在 `toolCall` 下用 `["n_tc","n_tool","selectedTools"]` 边
+     - MCP / HTTP 工具集：`create-mcp` / `create-http` 创建同步；`wf tool test <id|mcp-id/name|http-id/name> --params '{...}'` 单测
    - 定时 / 版本：`wf schedule <appId> [--cron … | --off]` / `wf ver ls|diff|publish|rollback <appId>`
-2. **知识库入库**：`fastgpt kb ingest <kbId> <file|dir|url...>`
-   - `kb plan` → `kb upload` → `kb tag` → `kb wait`
+2. **知识库入库**：`fastgpt kb ingest <kbId> <file|dir|url...>`（`plan` → `upload` → `tag` → `wait`）
 
 ## 3. 运行、静默诊断与省 Token
 
-- 单次对话 / 直传：`fastgpt run <appId> -q "…" [--vars '{"a":1}'] [--file-local ./a.md] [--trace]`
-  - 无返回或报错时自动静默跑 `log-check`（筛报错节点）+ `ui-check`（查画布报错），可用 `--no-log-check` / `--no-ui-check` 关闭
+- 单次运行：`fastgpt run <appId> -q "…" [--vars '{"a":1}'] [--file-local ./a.md] [--trace]`
+  - 无返回或报错时自动静默跑 `log-check` + `ui-check`（`--no-log-check` / `--no-ui-check` 可关）
 - 批量并发：`fastgpt run batch <appId> --ids-file ids.txt --parallel 5 --out r.jsonl [--resume]`
 - 日志轨迹：`fastgpt run logs <appId> --trace` / `fastgpt run trace <appId> <chatId> [dataId]`
 - 省 Token：`--compact` 与 `--fields a,b`；遇 `error.dead_end: true` 立即停手汇报 `error.hint`

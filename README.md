@@ -61,7 +61,7 @@ fastgpt schema chat
 |---|---|---|
 | **元自省** | `status` / `help` / `describe` / `schema` | 环境体检、域路由、精确参数 Schema、36 节点契约 |
 | **`env`** | `env init` / `login` / `logout` / `account` / `key` / `model` / `dsl` | 多实例账号隔离、OpenAPI Key 管理、24 位 `modelId` 缓存、实例 DSL 版本快照 |
-| **`wf`** | `wf ship`（`lint → check → push → diff → test → ui`） / `wf schedule` / `wf ver` / `wf ls` / `wf get` / `wf rm` | 工作流静态校验、落库防丢字段核对、草稿/正式双步发布、定时触发配置、版本对比与回滚 |
+| **`wf`** | `wf ship`（`lint → check → push → diff → test → ui`） / `wf tool` / `wf schedule` / `wf ver` / `wf ls` / `wf get` / `wf rm` | 工作流静态校验、三类工具（工作流/MCP/HTTP）创建挂载与统一单测、草稿/正式双步发布、定时触发配置、版本对比与回滚 |
 | **`kb`** | `kb ingest`（`plan → upload → tag → wait`） / `kb ls` / `kb get` / `kb create` / `kb update` / `kb doc` / `kb search` / `kb rm` | 文件/目录/图片/表格/URL/文本自动路由入库、按维度名自动解析 `tagId` 批量打标、训练轮询与召回验证 |
 | **`run`** | `run` / `run upload` / `run batch` / `run logs` / `run trace` | OpenAPI 对话、本地文件免隧道直传、单进程并发批量执行与 JSONL 断点续跑、日志失败分级与节点/子链路轨迹 |
 | **`iam`** | `iam access` / `iam member` | 应用/知识库协作者权限读写（1 管理 + 2 写 + 4 读）与团队成员管理 |
@@ -78,7 +78,13 @@ fastgpt wf ship examples/dsl-basic.json --shadow
 
 # 创建并测试工具工作流（type: plugin，含 pluginInput 自动识别，支持 --vars 验证 pluginOutput）
 fastgpt wf ship examples/dsl-plugin.json --vars '{"a":7,"b":6}'
-fastgpt wf ls --type plugin
+
+# 三类工具（工作流 / MCP 工具集 / HTTP 工具集）统一管理与独立单测
+fastgpt wf tool ls --all
+fastgpt wf tool create-mcp --name 高德地图 --url https://.../mcp
+fastgpt wf tool create-http --file examples/http-tools.json
+fastgpt wf tool inspect <appId>
+fastgpt wf tool test <appId|mcp-id/name|http-id/name> --params '{"city":"苏州"}'
 
 # 更新已有应用并同步配置云端定时触发（走 FastGPT 原生 scheduledTriggerConfig）
 fastgpt wf push wf.json --app <appId> -m "更新分类提示词" --cron "0 */5 * * *" --cron-tz Asia/Shanghai
