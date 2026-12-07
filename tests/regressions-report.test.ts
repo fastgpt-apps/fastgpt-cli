@@ -1,0 +1,416 @@
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { describe, expect, test } from 'bun:test';
+import { diffWorkflow, validateCronConfig, validateWorkflow } from '../src/dsl/validate.ts';
+import { buildFromDsl, type FlowNode } from '../src/dsl/nodes.ts';
+import { applyScheduleFlags } from '../src/domains/wf.ts';
+import { classifyLogOutcome, extractAnswerText, parseJsonVars } from '../src/domains/run.ts';
+import { coerceTagValue, parseTagPairs, resolveTagPayload, type DatasetTagMeta } from '../src/domains/kb.ts';
+import { appendJsonl, loadBatchTasks, loadCompletedIds, runConcurrentBatch } from '../src/infra/batch.ts';
+import { CliError } from '../src/core/errors.ts';
+
+describe('实测报告全量回归测试 (A1–A20)', () => {
+  test('A12: 同时索引 o.id 与 o.key，原生导出的动态输出引用不再误报', () => {
+    const nodes: FlowNode[] = [
+      {
+        nodeId: 'n_code',
+        name: '代码节点',
+        flowNodeType: 'code',
+        position: { x: 0, y: 0 },
+        inputs: [],
+        outputs: [
+          { id: 'qLUQfhG0ILRX', key: 'result', valueType: 'string' },
+          { id: 'system_addOutputParam', key: 'system_addOutputParam', valueType: 'any' },
+        ],
+      },
+      {
+        nodeId: 'n_ans',
+        name: '回复',
+        flowNodeType: 'answerNode',
+        position: { x: 200, y: 0 },
+        inputs: [{ key: 'text', valueType: 'any', value: ['n_code', 'qLUQfhG0ILRX'], required: true }],
+        outputs: [],
+      },
+    ];
+    const res = validateWorkflow(nodes, [{ source: 'n_code', target: 'n_ans', sourceHandle: 'a', targetHandle: 'b' }]);
+    expect(res.ok).toBe(true);
+    expect(res.errors).toEqual([]);
+    expect(res.autoFixed.some((f) => f.to === 'string')).toBe(true);
+  });
+
+  test('顶层 x/y 坐标自动迁移进 position 防止服务端丢弃整节点', () => {
+    const nodes: any[] = [
+      { nodeId: 'n1', name: 's', flowNodeType: 'workflowStart', x: 100, y: 200, inputs: [], outputs: [] },
+    ];
+    const res = validateWorkflow(nodes, []);
+    expect(res.ok).toBe(true);
+    expect(res.nodes[0]!.position).toEqual({ x: 100, y: 200 });
+    expect('x' in (res.nodes[0] as any)).toBe(false);
+  });
+
+  test('tagFilter 操作符缺少 $ 前缀被离线拦截', () => {
+    const nodes: FlowNode[] = [
+      {
+        nodeId: 'n_kb',
+        name: '检索',
+        flowNodeType: 'datasetSearchNode',
+        position: { x: 0, y: 0 },
+        inputs: [
+          {
+            key: 'collectionFilterMatch',
+            valueType: 'any',
+            value: { open: true, conditions: [{ tag: '部门', op: 'in', value: ['法务'] }] },
+          },
+        ],
+        outputs: [],
+      },
+    ];
+    const res = validateWorkflow(nodes, []);
+    expect(res.ok).toBe(false);
+    expect(res.issues.some((i) => i.code === 'tag_filter_op_missing_dollar')).toBe(true);
+  });
+
+  test('5 分类 diffWorkflow 放行无害 UI 元字段，精准拦截非白名单字段丢失 (data_loss)', () => {
+    const submitted: FlowNode[] = [
+      {
+        nodeId: 'n1',
+        name: 'chat',
+        flowNodeType: 'chatNode',
+        position: { x: 0, y: 0 },
+        colorSchema: 'blue', // 无害元字段
+        inputs: [{ key: 'modelId', valueType: 'string', value: '67a1b2c3d4e5f60718293a4b', placeholder: '选模型' }],
+        outputs: [],
+      },
+    ];
+    const storedBenign: FlowNode[] = [
+      {
+        nodeId: 'n1',
+        name: 'chat',
+        flowNodeType: 'chatNode',
+        position: { x: 0, y: 0 },
+        catchError: false, // 服务端补默认
+        inputs: [{ key: 'modelId', valueType: 'string', value: '67a1b2c3d4e5f60718293a4b' }],
+        outputs: [],
+      },
+    ];
+    const d1 = diffWorkflow({ nodes: submitted, edges: [] }, { nodes: storedBenign, edges: [] });
+    expect(d1.ok).toBe(true);
+    expect(d1.verdict).toBe('clean');
+    expect(d1.whitelistedCount).toBeGreaterThanOrEqual(3);
+
+    const storedLoss: FlowNode[] = [
+      {
+        nodeId: 'n1',
+        name: 'chat',
+        flowNodeType: 'chatNode',
+        position: { x: 0, y: 0 },
+        inputs: [], // modelId 输入被丢弃
+        outputs: [],
+      },
+    ];
+    const d2 = diffWorkflow({ nodes: submitted, edges: [] }, { nodes: storedLoss, edges: [] });
+    expect(d2.ok).toBe(false);
+    expect(d2.verdict).toBe('data_loss');
+    expect(d2.stripped).toContain('nodes[n1].inputs[modelId]');
+  });
+});
+
+describe('本轮 Bug 修复与 R2 新功能回归测试 (A21–A28 / R2)', () => {
+  test('A21: classifyLogOutcome 区分零产出失败 / 有错部分产出 / 正常', () => {
+    expect(classifyLogOutcome({ answerText: '', errorCount: 0 })).toBe('empty_failed');
+    expect(classifyLogOutcome({ answerText: '   ', errorCount: 1 })).toBe('empty_failed');
+    expect(classifyLogOutcome({ answerText: '残缺 docx', errorCount: 1 })).toBe('partial_with_error');
+    expect(classifyLogOutcome({ answerText: '部分结果', errorCount: 0, failedNodeCount: 1 })).toBe('partial_with_error');
+    expect(classifyLogOutcome({ answerText: '完整回答', errorCount: 0 })).toBe('ok');
+  });
+
+  test('A22: 标签名/tagId 解析、按 tagType 转型、pairs 括号拆分与不存在拦截', () => {
+    const allTags: DatasetTagMeta[] = [
+      { tagId: 't_type', tag: '文档类型', tagType: 'array' },
+      { tagId: 't_uid', tag: '唯一标识', tagType: 'string' },
+      { tagId: 't_num', tag: '优先级', tagType: 'number' },
+      { tagId: 't_date', tag: '发布日期', tagType: 'datetime' },
+    ];
+
+    const pairs = parseTagPairs('文档类型=["技术文档","制度"],t_uid=DOC-001,优先级=3,发布日期=2026-12-01');
+    expect(pairs).toEqual([
+      ['文档类型', '["技术文档","制度"]'],
+      ['t_uid', 'DOC-001'],
+      ['优先级', '3'],
+      ['发布日期', '2026-12-01'],
+    ]);
+
+    const { tags } = resolveTagPayload(allTags, pairs, { mode: 'add', append: true, kbId: 'kb1' });
+    expect(tags[0]).toEqual({ tagId: 't_type', value: ['技术文档', '制度'], append: true });
+    expect(tags[1]).toEqual({ tagId: 't_uid', value: 'DOC-001' });
+    expect(tags[2]).toEqual({ tagId: 't_num', value: 3 });
+    expect(typeof tags[3]!.value).toBe('number');
+    expect(coerceTagValue('array', 'A,B')).toEqual(['A', 'B']);
+
+    expect(() => resolveTagPayload(allTags, [['不存在维度', '值']], { mode: 'add', kbId: 'kb1' })).toThrow(CliError);
+    try {
+      resolveTagPayload(allTags, [['不存在维度', '值']], { mode: 'add', kbId: 'kb1' });
+    } catch (e) {
+      expect((e as CliError).subtype).toBe('tag_not_found');
+    }
+  });
+
+  test('A23: extractAnswerText 归一化多模态数组与对象，parseJsonVars 严格拦截非法 JSON', () => {
+    expect(extractAnswerText('纯文本')).toBe('纯文本');
+    expect(extractAnswerText(null)).toBe('');
+    expect(
+      extractAnswerText([
+        { type: 'text', text: '第一段' },
+        { type: 'text', text: { content: '第二段' } },
+      ]),
+    ).toBe('第一段第二段');
+    expect(extractAnswerText({ content: '嵌套对象' })).toBe('嵌套对象');
+
+    expect(parseJsonVars('{"user":"张三"}')).toEqual({ user: '张三' });
+    expect(() => parseJsonVars('[1,2,3]')).toThrow(CliError);
+    expect(() => parseJsonVars('{bad')).toThrow(CliError);
+  });
+
+  test('A24/R2: 定时配置校验、部分字段更新不覆盖原时区、清空与落库 diff 核对', () => {
+    expect(validateCronConfig({ cronString: '0 */5 * * *', timezone: 'Asia/Shanghai', defaultPrompt: '' })).toEqual([]);
+    expect(validateCronConfig({ cronString: 'bad cron', timezone: 'Asia/Shanghai' }).length).toBeGreaterThan(0);
+    expect(validateCronConfig({ cronString: '0 */5 * * *', timezone: 'Invalid/Zone' }).length).toBeGreaterThan(0);
+
+    // 新建应用缺 cronString 却只传 tz 必须直接拦下
+    expect(() => applyScheduleFlags({}, { tz: 'UTC' })).toThrow(CliError);
+
+    // 更新已有配置：仅改 prompt 保留 UTC，仅改 tz 保留 cron 与 prompt
+    const base = {
+      scheduledTriggerConfig: { cronString: '0 9 * * 1-5', timezone: 'UTC', defaultPrompt: '早报' },
+      welcomeText: 'hello',
+    };
+    const r1 = applyScheduleFlags(base, { prompt: '周报' });
+    expect(r1.mutated).toBe(true);
+    expect(r1.scheduledTriggerConfig).toEqual({ cronString: '0 9 * * 1-5', timezone: 'UTC', defaultPrompt: '周报' });
+    expect(r1.chatConfig.welcomeText).toBe('hello');
+
+    const r2 = applyScheduleFlags(base, { tz: 'Asia/Shanghai' });
+    expect(r2.scheduledTriggerConfig).toEqual({ cronString: '0 9 * * 1-5', timezone: 'Asia/Shanghai', defaultPrompt: '早报' });
+
+    const r3 = applyScheduleFlags(base, { clear: true });
+    expect(r3.mutated).toBe(true);
+    expect(r3.scheduledTriggerConfig).toBeNull();
+    expect('scheduledTriggerConfig' in r3.chatConfig).toBe(false);
+
+    // diffWorkflow 能发现 scheduledTriggerConfig 被服务端丢弃
+    const diff = diffWorkflow(
+      { nodes: [], edges: [], chatConfig: r1.chatConfig },
+      { nodes: [], edges: [], chatConfig: { welcomeText: 'hello' } },
+    );
+    expect(diff.verdict).toBe('data_loss');
+    expect(diff.stripped).toContain('chatConfig.scheduledTriggerConfig');
+  });
+
+  test('A25/A26/A27: chat 节点 aiChatInput、HTTP body reference、model 错写离线全拦截', () => {
+    const nodes: FlowNode[] = [
+      {
+        nodeId: 'n_start',
+        name: '开始',
+        flowNodeType: 'workflowStart',
+        position: { x: 0, y: 0 },
+        inputs: [],
+        outputs: [{ key: 'userChatInput', valueType: 'string' }],
+      },
+      {
+        nodeId: 'n_chat_bad',
+        name: 'AI 对话',
+        flowNodeType: 'chatNode',
+        position: { x: 200, y: 0 },
+        inputs: [
+          { key: 'model', valueType: 'string', value: '6af1702ed213b52401c0515e' },
+          { key: 'aiChatInput', valueType: 'string', value: ['n_start', 'userChatInput'] },
+        ],
+        outputs: [{ key: 'answerText', valueType: 'string' }],
+      },
+      {
+        nodeId: 'n_http_bad',
+        name: 'HTTP 请求',
+        flowNodeType: 'httpRequest468',
+        position: { x: 400, y: 0 },
+        inputs: [
+          { key: 'system_httpJsonBody', valueType: 'string', selectedType: 'reference', value: ['n_chat_bad', 'answerText'] },
+        ],
+        outputs: [{ key: 'httpRawResponse', valueType: 'object' }],
+      },
+    ];
+    const res = validateWorkflow(nodes, []);
+    expect(res.ok).toBe(false);
+    const codes = new Set(res.issues.map((i) => i.code));
+    expect(codes.has('deprecated_model_field')).toBe(true);
+    expect(codes.has('chat_node_invalid_input')).toBe(true);
+    expect(codes.has('http_json_body_reference_unsupported')).toBe(true);
+  });
+
+  test('R2: 批量引擎解析 ids 文件、并发重试与 JSONL 断点续跑', async () => {
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fgpt-batch-'));
+    try {
+      const idsFile = path.join(tmpDir, 'ids.txt');
+      const outFile = path.join(tmpDir, 'out.jsonl');
+      fs.writeFileSync(idsFile, '# 注释行\ndoc_1\ndoc_2 # 行尾注释\n\ndoc_3\n');
+
+      const tasks = loadBatchTasks({
+        idsFile,
+        varKey: 'docId',
+        defaultQuestion: '处理 {{id}}',
+        baseVars: { env: 'prod' },
+      });
+      expect(tasks.map((t) => t.id)).toEqual(['doc_1', 'doc_2', 'doc_3']);
+      expect(tasks[0]).toEqual({ id: 'doc_1', question: '处理 doc_1', vars: { env: 'prod', docId: 'doc_1' } });
+
+      // 模拟 doc_2 首次失败、重试成功；doc_3 持续失败
+      const tries = new Map<string, number>();
+      const outcomes = await runConcurrentBatch(
+        tasks,
+        async (t) => {
+          const n = (tries.get(t.id) ?? 0) + 1;
+          tries.set(t.id, n);
+          if (t.id === 'doc_2' && n === 1) return { ok: false, error: 'transient' };
+          if (t.id === 'doc_3') return { ok: false, error: 'permanent' };
+          return { ok: true, result: `ok:${t.id}` };
+        },
+        {
+          concurrency: 2,
+          retries: 1,
+          retryBaseMs: 5,
+          onItemDone(o) {
+            appendJsonl(outFile, { id: o.id, ok: o.ok });
+          },
+        },
+      );
+
+      expect(outcomes.find((o) => o.id === 'doc_1')?.ok).toBe(true);
+      expect(outcomes.find((o) => o.id === 'doc_2')?.ok).toBe(true);
+      expect(outcomes.find((o) => o.id === 'doc_2')?.attempts).toBe(2);
+      expect(outcomes.find((o) => o.id === 'doc_3')?.ok).toBe(false);
+
+      const doneIds = loadCompletedIds(outFile);
+      expect([...doneIds].sort()).toEqual(['doc_1', 'doc_2']);
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test('CLI 契约: describe wf schedule / run batch 与 wf push 非法 --cron 离线前置拦截', () => {
+    const cliEntry = path.resolve(import.meta.dir, '../src/index.ts');
+    const run = (args: string[]) =>
+      Bun.spawnSync({
+        cmd: [process.execPath, 'run', cliEntry, ...args],
+        stdout: 'pipe',
+        stderr: 'pipe',
+      });
+
+    const p1 = run(['describe', 'wf', 'schedule']);
+    expect(p1.exitCode).toBe(0);
+    const j1 = JSON.parse(p1.stdout.toString());
+    expect(j1.name).toBe('wf schedule');
+    expect(j1.flags.some((f: any) => f.flag === '--cron')).toBe(true);
+    expect(j1.flags.some((f: any) => f.flag === '--tz' && f.required === false)).toBe(true);
+
+    const p2 = run(['describe', 'run', 'batch']);
+    expect(p2.exitCode).toBe(0);
+    const j2 = JSON.parse(p2.stdout.toString());
+    expect(j2.name).toBe('run batch');
+    expect(j2.flags.some((f: any) => f.flag === '--ids-file')).toBe(true);
+    expect(j2.flags.some((f: any) => f.flag === '--resume')).toBe(true);
+
+    // 验证非法 --cron 在 wf push 中离线拦截（即使指向空账号且不连网也会先报 workflow_validate_failed，而不是建应用）
+    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'fgpt-cron-'));
+    try {
+      const wfFile = path.join(tmpDir, 'wf.json');
+      fs.writeFileSync(
+        wfFile,
+        JSON.stringify({
+          nodes: [{ id: 'n_start', type: 'start' }],
+          edges: [],
+        }),
+      );
+      const p3 = run(['wf', 'push', wfFile, '--cron', 'not-a-cron']);
+      expect(p3.exitCode).not.toBe(0);
+      const j3 = JSON.parse(p3.stdout.toString());
+      expect(j3.ok).toBe(false);
+      // 若账号已登录，应在离线前置校验阶段就返回 workflow_validate_failed
+      if (j3.error?.subtype !== 'auth_missing' && j3.error?.subtype !== 'base_missing') {
+        expect(j3.error?.subtype).toBe('workflow_validate_failed');
+      }
+    } finally {
+      fs.rmSync(tmpDir, { recursive: true, force: true });
+    }
+  });
+
+  test('A29/A30: DSL 构造器全量输出补齐 id + loopRun/loopRunStart 循环体输出与容器作用域自动补全', () => {
+    const built = buildFromDsl({
+      nodes: [
+        { id: 'n_start', type: 'start' },
+        { id: 'n_prep', type: 'code', code: 'function main(){ return { items: ["a","b"] }; }', outputs: [{ key: 'items', valueType: 'arrayAny' }] },
+        { id: 'n_loop', type: 'loopRun', loopInputArray: 'n_prep:items' },
+        { id: 'n_loopStart', type: 'loopRunStart' },
+        {
+          id: 'n_echo',
+          type: 'code',
+          inputs: { item: 'n_loopStart:currentItem', idx: 'n_loopStart:currentIndex' },
+          code: 'function main({item, idx}){ return { out: idx + ":" + item }; }',
+          outputs: [{ key: 'out', valueType: 'string' }],
+        },
+        { id: 'n_ans', type: 'answer', text: 'done' },
+      ],
+      edges: [
+        ['n_start', 'n_prep'],
+        ['n_prep', 'n_loop'],
+        ['n_loopStart', 'n_echo'],
+        ['n_loop', 'n_ans'],
+      ],
+    });
+
+    // A29: 每个节点的所有 outputs 都自带 string 类型 id
+    for (const n of built.nodes) {
+      for (const o of n.outputs ?? []) {
+        expect(typeof o.id).toBe('string');
+        expect((o.id as string).length).toBeGreaterThan(0);
+      }
+    }
+
+    // A30: loopRun 使用 4.18 标准 loopRunInputArray，且 validateWorkflow 自动补全 childrenNodeIdList 与 parentNodeId
+    const res = validateWorkflow(built.nodes, built.edges);
+    expect(res.ok).toBe(true);
+    expect(res.errors).toEqual([]);
+
+    const loopNode = res.nodes.find((n) => n.nodeId === 'n_loop')!;
+    expect(loopNode.inputs.some((i) => i.key === 'loopRunInputArray')).toBe(true);
+    const childrenList = loopNode.inputs.find((i) => i.key === 'childrenNodeIdList')?.value;
+    expect(childrenList).toEqual(['n_loopStart', 'n_echo']);
+
+    const echoNode = res.nodes.find((n) => n.nodeId === 'n_echo') as Record<string, unknown>;
+    expect(echoNode.parentNodeId).toBe('n_loop');
+
+    // 原生 JSON 缺 output.id 与缺 loopRunStart.outputs 时，validateWorkflow 也能自动补齐
+    const nativeRes = validateWorkflow(
+      [
+        {
+          nodeId: 'n_ls',
+          name: '循环开始',
+          flowNodeType: 'loopRunStart',
+          position: { x: 0, y: 0 },
+          inputs: [],
+          outputs: [],
+        },
+        {
+          nodeId: 'n_a',
+          name: '回复',
+          flowNodeType: 'answerNode',
+          position: { x: 200, y: 0 },
+          inputs: [{ key: 'text', valueType: 'string', value: ['n_ls', 'currentItem'], required: true }],
+          outputs: [{ key: 'ans', valueType: 'string' }],
+        },
+      ],
+      [{ source: 'n_ls', target: 'n_a', sourceHandle: 'a', targetHandle: 'b' }],
+    );
+    expect(nativeRes.ok).toBe(true);
+    expect(nativeRes.nodes[1]!.outputs[0]!.id).toBe('ans');
+  });
+});

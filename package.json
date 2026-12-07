@@ -1,7 +1,7 @@
 {
   "name": "fastgpt-cli",
-  "version": "0.4.2",
-  "description": "命令行管理 FastGPT：工作流 DSL 构建、知识库文档与 QA 导入、权限配置、发布渠道、运行调试",
+  "version": "2.0.0",
+  "description": "FastGPT CLI v2 — TypeScript + Bun/Node 双运行时 · 主管道派生子命令 · LLM 最小上下文自省 CLI",
   "type": "module",
   "bin": {
     "fastgpt": "./bin/fastgpt.mjs"
@@ -11,13 +11,11 @@
   },
   "files": [
     "bin",
-    "lib",
+    "src",
     "examples",
-    "tests",
     "SKILL.md",
     "README.md",
-    "LICENSE",
-    "tools"
+    "LICENSE"
   ],
   "keywords": [
     "fastgpt",
@@ -25,30 +23,32 @@
     "workflow",
     "rag",
     "llm",
-    "agent"
+    "agent",
+    "bun"
   ],
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/fastgpt-apps/fastgpt-cli.git"
+    "url": "git+https://github.com/SNKK2/fastgpt-cli.git"
   },
-  "homepage": "https://github.com/fastgpt-apps/fastgpt-cli#readme",
+  "homepage": "https://github.com/SNKK2/fastgpt-cli#readme",
   "bugs": {
-    "url": "https://github.com/fastgpt-apps/fastgpt-cli/issues"
+    "url": "https://github.com/SNKK2/fastgpt-cli/issues"
   },
   "scripts": {
-    "test": "node tests/smoke.mjs && node --test tests/*.test.mjs",
-    "test:validate": "node bin/fastgpt.mjs wf validate examples/dsl-contract-review.json",
-    "test:all": "npm test && npm run test:validate",
-    "gen:catalog": "node tools/gen-node-catalog.mjs",
-    "build:bin": "bun build --compile --minify bin/fastgpt.mjs --outfile dist/fastgpt"
+    "dev": "bun run src/index.ts",
+    "test": "bun test",
+    "typecheck": "bunx tsc --noEmit",
+    "build:node": "bun build src/index.ts --target=bun --minify --define __BUILD_COMMIT__='\"v2.0.0\"' --outfile bin/fastgpt.mjs && node -e \"const fs=require('fs'),p='bin/fastgpt.mjs';const s=fs.readFileSync(p,'utf8').replace(/^#!.*\\n/,'').replace(/^\\/\\/ @bun\\n/,'');fs.writeFileSync(p,'#!/usr/bin/env node\\n'+s);fs.chmodSync(p,0o755);\"",
+    "build:bin": "bun build --compile --minify --define __BUILD_COMMIT__=\"\\\"$(git rev-parse --short HEAD 2>/dev/null || echo dev)\\\"\" --define __BUILD_TIME__=\"\\\"$(date -u +%Y-%m-%dT%H:%M:%SZ)\\\"\" src/index.ts --outfile dist/fastgpt",
+    "install:local": "bun run build:bin && mkdir -p ~/.local/bin && cp dist/fastgpt ~/.local/bin/fastgpt && chmod +x ~/.local/bin/fastgpt",
+    "prepublishOnly": "bun test && bun run typecheck && bun run build:node"
   },
   "dependencies": {
-    "exceljs": "4.4.0"
+    "zod": "^3.24.2"
   },
-  "overrides": {
-    "exceljs": {
-      "uuid": "11.1.1"
-    }
+  "devDependencies": {
+    "@types/bun": "latest",
+    "typescript": "^5.7.3"
   }
 }

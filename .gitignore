@@ -1,8 +1,11 @@
-# 凭证
+# 凭证与本地私有配置
 .fastgpt/
 .env
 *.cookies
 *.cookies.json
+.pi/
+CLAUDE.md
+docs/CLI缺陷-*.md
 
 # 依赖
 node_modules/
@@ -12,7 +15,7 @@ node_modules/
 .DS_Store
 *.tmp
 
-# 构建产物（bun build --compile）
+# Bun 编译二进制产物（bin/fastgpt.mjs 为 npm 分发入口，保留在仓库中）
 dist/
 
 # 测试产物

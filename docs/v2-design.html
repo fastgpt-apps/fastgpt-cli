@@ -1,0 +1,1046 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>fastgpt-cli v2 架构设计文档 — 全新语义 · 主管道与派生子命令 · LLM 最小上下文</title>
+<style>
+  :root{
+    --bg:#070c16; --bg2:#0c1322; --panel:#111a2d; --panel2:#162238; --line:#21314d; --line2:#2d4268;
+    --tx:#e8eef8; --tx2:#9fb0ca; --tx3:#687c9a;
+    --indigo:#818cf8; --cyan:#22d3ee; --green:#34d399; --amber:#fbbf24; --red:#fb7185; --violet:#c084fc;
+  }
+  *{box-sizing:border-box}
+  html{scroll-behavior:smooth}
+  body{
+    margin:0; color:var(--tx);
+    background:
+      radial-gradient(1000px 520px at 88% -8%, rgba(129,140,248,.14), transparent 62%),
+      radial-gradient(760px 440px at 4% 2%, rgba(34,211,238,.10), transparent 60%),
+      var(--bg);
+    font:14.5px/1.68 -apple-system,BlinkMacSystemFont,"PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
+    -webkit-font-smoothing:antialiased;
+  }
+  code,pre,.mono{font-family:"SF Mono",Menlo,Consolas,"Liberation Mono",monospace}
+  a{color:var(--cyan);text-decoration:none}
+  a:hover{text-decoration:underline}
+
+  .topnav{
+    position:sticky; top:0; z-index:40;
+    background:rgba(7,12,22,.86); backdrop-filter:blur(12px);
+    border-bottom:1px solid var(--line);
+  }
+  .topnav-inner{
+    max-width:1320px; margin:0 auto; padding:10px 24px;
+    display:flex; align-items:center; gap:18px; overflow-x:auto;
+  }
+  .brand{font:700 13.5px/1 monospace; color:var(--tx); white-space:nowrap; display:flex; align-items:center; gap:8px}
+  .brand .ver{font:700 11px/1 monospace; background:linear-gradient(135deg,var(--indigo),var(--cyan)); color:#060a13; padding:3px 7px; border-radius:5px}
+  .nav-links{display:flex; gap:6px; margin-left:auto}
+  .nav-links a{
+    color:var(--tx2); font-size:12.5px; padding:5px 10px; border-radius:7px; white-space:nowrap;
+    border:1px solid transparent; transition:.15s;
+  }
+  .nav-links a:hover{color:var(--tx); background:var(--panel); border-color:var(--line); text-decoration:none}
+
+  .wrap{max-width:1320px; margin:0 auto; padding:32px 24px 96px}
+  h1{font-size:30px; margin:0 0 8px; letter-spacing:-.5px; line-height:1.25}
+  h2{font-size:21px; margin:56px 0 10px; letter-spacing:-.2px; display:flex; align-items:center; gap:10px; scroll-margin-top:68px}
+  h2 .n{font:700 12px/1 monospace; color:#060a13; background:var(--indigo); padding:5px 8px; border-radius:6px}
+  h3{font-size:15px; margin:26px 0 10px; color:var(--tx); display:flex; align-items:center; gap:8px}
+  p{margin:8px 0; color:var(--tx2)}
+  .sub{color:var(--tx2); max-width:960px; font-size:15px}
+
+  .hero{
+    border:1px solid var(--line); border-radius:16px; padding:28px 30px;
+    background:linear-gradient(155deg,#131e36,#0b1222 65%); position:relative; overflow:hidden;
+  }
+  .hero:after{
+    content:""; position:absolute; right:-70px; top:-90px; width:420px; height:420px; border-radius:50%;
+    background:radial-gradient(circle,rgba(129,140,248,.18),transparent 68%); pointer-events:none;
+  }
+  .badges{display:flex; flex-wrap:wrap; gap:8px; margin-top:16px}
+  .badge{font:600 12px/1 monospace; color:var(--tx2); border:1px solid var(--line); background:#0a1220; padding:6px 10px; border-radius:999px}
+  .badge b{color:var(--cyan)}
+  .kpis{display:grid; grid-template-columns:repeat(auto-fit,minmax(175px,1fr)); gap:12px; margin-top:22px}
+  .kpi{border:1px solid var(--line); background:#0d1628; border-radius:12px; padding:14px 16px}
+  .kpi .v{font:700 22px/1.15 monospace; color:var(--tx)}
+  .kpi .v .old{font-size:13px; color:var(--tx3); text-decoration:line-through; margin-right:6px; font-weight:500}
+  .kpi .v .new{color:var(--green)}
+  .kpi .k{font-size:12px; color:var(--tx3); margin-top:6px}
+
+  .grid{display:grid; gap:14px}
+  .g2{grid-template-columns:repeat(auto-fit,minmax(360px,1fr))}
+  .g3{grid-template-columns:repeat(auto-fit,minmax(280px,1fr))}
+  .g4{grid-template-columns:repeat(auto-fit,minmax(220px,1fr))}
+  .card{border:1px solid var(--line); background:var(--panel); border-radius:13px; padding:16px 18px}
+  .card .t{font-weight:650; font-size:14.5px; display:flex; align-items:center; gap:8px}
+  .card .d{color:var(--tx2); font-size:13px; margin-top:7px}
+  .dot{width:8px; height:8px; border-radius:50%; background:var(--indigo); flex:0 0 auto}
+  .dot.c{background:var(--cyan)} .dot.g{background:var(--green)} .dot.a{background:var(--amber)} .dot.r{background:var(--red)} .dot.v{background:var(--violet)}
+
+  .note{border-left:3px solid var(--indigo); background:#0f1830; padding:12px 16px; border-radius:0 10px 10px 0; margin:14px 0; font-size:13.5px; color:var(--tx2)}
+  .note.good{border-color:var(--green); background:#0c231f}
+  .note.warn{border-color:var(--amber); background:#231d0e}
+  .note.bad{border-color:var(--red); background:#251219}
+  .note b{color:var(--tx)}
+
+  /* Pipeline 卡片 */
+  .pipe-box{border:1px solid var(--line2); background:linear-gradient(180deg,#0f1930,#09101f); border-radius:14px; padding:18px 20px; margin-top:14px}
+  .pipe-head{display:flex; flex-wrap:wrap; align-items:center; gap:10px; margin-bottom:12px}
+  .pipe-cmd{font:700 15px/1 monospace; color:var(--cyan)}
+  .pipe-desc{color:var(--tx2); font-size:13.5px}
+  .flow{display:flex; align-items:stretch; overflow-x:auto; padding:6px 0 8px}
+  .step{flex:1 0 155px; border:1px solid var(--line); background:var(--panel); border-radius:11px; padding:11px 13px}
+  .step .k{font:700 10.5px/1 monospace; color:var(--tx3); letter-spacing:.5px}
+  .step .n{font:700 13px/1.3 monospace; margin-top:5px; color:var(--cyan)}
+  .step .x{font-size:12px; color:var(--tx2); margin-top:5px; line-height:1.45}
+  .step.c{border-color:#1c4b66; background:#0c2030}
+  .step.i{border-color:#343f75; background:#141a35}
+  .step.g{border-color:#1f6048; background:#0d2520}
+  .step.a{border-color:#634d1d; background:#241d0e}
+  .step.v{border-color:#4f3175; background:#1b122b}
+  .arrow{flex:0 0 auto; display:flex; align-items:center; color:#455f8f; padding:0 6px; font-size:17px; font-weight:700}
+  .pipe-slice{margin-top:10px; display:flex; flex-wrap:wrap; gap:8px; font-size:12px; color:var(--tx2)}
+
+  .layers{display:grid; gap:10px; margin-top:14px}
+  .layer{border:1px solid var(--line); border-radius:12px; background:var(--panel); overflow:hidden}
+  .layer>.head{display:flex; align-items:center; gap:10px; padding:11px 16px; background:#0e172c; border-bottom:1px solid var(--line)}
+  .layer>.head .idx{font:700 11px/1 monospace; color:#060a13; padding:4px 7px; border-radius:5px; background:var(--cyan)}
+  .layer:nth-child(2)>.head .idx{background:var(--indigo)}
+  .layer:nth-child(3)>.head .idx{background:var(--violet)}
+  .layer:nth-child(4)>.head .idx{background:var(--green)}
+  .layer:nth-child(5)>.head .idx{background:var(--amber)}
+  .layer>.head .nm{font-weight:650; font-size:14px}
+  .layer>.head .tag{margin-left:auto; font:600 11px/1 monospace; color:var(--tx3); border:1px solid var(--line); padding:4px 8px; border-radius:6px; white-space:nowrap}
+  .layer>.body{padding:13px 16px; display:grid; gap:10px; grid-template-columns:repeat(auto-fit,minmax(220px,1fr))}
+  .slot{border:1px dashed #2a3d5e; border-radius:9px; padding:10px 12px; background:#0a1222}
+  .slot .h{font-weight:600; font-size:13px; color:var(--tx)}
+  .slot .s{font-size:12px; color:var(--tx3); margin-top:4px; line-height:1.55}
+  .slot code{color:var(--cyan); font-size:11.5px}
+
+  table{width:100%; border-collapse:collapse; margin-top:12px; font-size:13px}
+  th,td{text-align:left; padding:10px 12px; border-bottom:1px solid var(--line); vertical-align:top}
+  th{color:var(--tx3); font-weight:600; font-size:11.5px; letter-spacing:.5px; text-transform:uppercase; background:#0d1526}
+  tbody tr:hover{background:#0e172a}
+  td code, p code, li code, .pipe-slice code{color:var(--cyan); font-size:12px; background:#0a1324; padding:1px 5px; border-radius:4px; border:1px solid #1b2a45}
+  pre{
+    background:#050a13; border:1px solid var(--line); border-radius:11px;
+    padding:14px 16px; overflow:auto; font-size:12.2px; line-height:1.6; color:#cddaf0; margin:10px 0;
+  }
+  pre .cm{color:#5a6e91} pre .key{color:var(--cyan)} pre .str{color:var(--green)} pre .num{color:var(--amber)} pre .kw{color:var(--violet)}
+
+  .pill{display:inline-block; font:600 11px/1 monospace; padding:3px 7px; border-radius:5px; border:1px solid; white-space:nowrap}
+  .pill.g{color:var(--green); border-color:#1f5f45; background:#0d2521}
+  .pill.c{color:var(--cyan); border-color:#1c4560; background:#0c2030}
+  .pill.i{color:var(--indigo); border-color:#31406b; background:#141d33}
+  .pill.a{color:var(--amber); border-color:#5f4a1c; background:#241d0e}
+  .pill.r{color:var(--red); border-color:#63283a; background:#27131a}
+  .pill.v{color:var(--violet); border-color:#4e3170; background:#1c132b}
+
+  .toolbar{display:flex; flex-wrap:wrap; gap:10px; align-items:center; margin:14px 0}
+  .search{
+    flex:1 1 260px; max-width:420px; background:#0a1222; border:1px solid var(--line2); color:var(--tx);
+    padding:8px 12px; border-radius:9px; font-size:13.5px; outline:none;
+  }
+  .search:focus{border-color:var(--cyan)}
+  .tabs{display:flex; flex-wrap:wrap; gap:6px}
+  .tab{
+    font:600 12px/1 monospace; color:var(--tx2); background:#0c1426; border:1px solid var(--line);
+    padding:7px 11px; border-radius:8px; cursor:pointer; transition:.15s;
+  }
+  .tab:hover{border-color:var(--line2); color:var(--tx)}
+  .tab.active{background:var(--indigo); color:#060a13; border-color:var(--indigo)}
+
+  .cmd-list{display:grid; gap:10px; margin-top:12px}
+  .cmd-item{border:1px solid var(--line); background:var(--panel); border-radius:12px; overflow:hidden}
+  .cmd-head{
+    display:flex; flex-wrap:wrap; align-items:center; gap:10px; padding:12px 16px;
+    cursor:pointer; user-select:none; background:#0f182c; transition:.15s;
+  }
+  .cmd-head:hover{background:#14203a}
+  .cmd-name{font:700 13.5px/1 monospace; color:var(--cyan)}
+  .cmd-summary{color:var(--tx2); font-size:13px; flex:1 1 240px}
+  .cmd-caret{color:var(--tx3); font:700 12px/1 monospace; transition:transform .15s}
+  .cmd-item.open .cmd-caret{transform:rotate(90deg); color:var(--cyan)}
+  .cmd-body{display:none; padding:14px 16px 16px; border-top:1px solid var(--line); background:#0a1120}
+  .cmd-item.open .cmd-body{display:block}
+  .schema-grid{display:grid; grid-template-columns:repeat(auto-fit,minmax(320px,1fr)); gap:12px}
+  .schema-box{border:1px solid var(--line); background:#070d19; border-radius:10px; padding:12px 14px}
+  .schema-box .lbl{font:700 11px/1 monospace; color:var(--tx3); text-transform:uppercase; letter-spacing:.6px; margin-bottom:8px; display:flex; align-items:center; justify-content:space-between}
+  .schema-box pre{margin:0; border:none; padding:0; background:transparent; font-size:11.8px}
+  .v2-opt{margin-top:10px; padding:9px 12px; border-radius:8px; background:#0d231f; border:1px solid #1e5742; font-size:12.5px; color:#b8f0db}
+  .v2-opt b{color:var(--green)}
+  .replaces{margin-top:8px; font-size:12px; color:var(--tx3)}
+
+  .bar-row{display:grid; grid-template-columns:180px 1fr 95px; gap:12px; align-items:center; margin:8px 0; font-size:12.5px}
+  .bar-track{height:10px; background:#0b1323; border:1px solid var(--line); border-radius:999px; overflow:hidden}
+  .bar-fill{height:100%; border-radius:999px}
+  .bar-fill.old{background:linear-gradient(90deg,#fb7185,#f59e0b)}
+  .bar-fill.new{background:linear-gradient(90deg,#22d3ee,#34d399)}
+
+  .footer{margin-top:64px; padding-top:20px; border-top:1px solid var(--line); color:var(--tx3); font-size:12.5px; display:flex; justify-content:space-between; flex-wrap:wrap; gap:10px}
+</style>
+</head>
+<body>
+
+<nav class="topnav">
+  <div class="topnav-inner">
+    <div class="brand">fastgpt-cli <span class="ver">v2 REBUILD</span></div>
+    <div class="nav-links">
+      <a href="#philosophy">1. 防翻源码与最小上下文</a>
+      <a href="#pipeline">2. 主管道与派生子命令</a>
+      <a href="#taxonomy">3. 全新 5 域语义树</a>
+      <a href="#schemas">4. 收发 Schema 账本</a>
+      <a href="#envelope">5. 协议信封与退出码</a>
+      <a href="#arch">6. TS + Bun 架构</a>
+      <a href="#versioning">7. 版本管理与 DSL 隔离</a>
+      <a href="#migration">8. v1→v2 映射与路线图</a>
+    </div>
+  </div>
+</nav>
+
+<div class="wrap">
+
+  <!-- HERO -->
+  <section class="hero">
+    <h1>fastgpt-cli v2 架构设计文档（推翻重建版）</h1>
+    <p class="sub">
+      彻底告别 v1 的历史补丁语义（94 命令 / 19 杂乱分组 / 5,727 行单文件），基于 <b>TypeScript + Bun</b> 从第一性原理重构。
+      核心范式：<b>「主管道 + 派生原子子命令」</b> + <b>Zod 单一事实来源</b> + <b>单文件二进制物理无源码分发</b>，让 LLM 用最少上下文完成最高密度的工作流交付、知识库构建与线上排错。
+    </p>
+    <div class="badges">
+      <span class="badge">当前进度: <b style="color:var(--green)">全部缺陷清零 + R1 本地文件直传已落地 (39/39 单测 · 云端真机全绿)</b></span>
+      <span class="badge">核心范式: <b>Pipeline → Derived Subcommands</b></span>
+      <span class="badge">Runtime: <b>Bun 1.4.5 + TypeScript + Zod</b></span>
+      <span class="badge">分发形态: <b>单文件二进制 (0 源码暴露)</b></span>
+      <span class="badge">语义收敛: <b>19 组 94 命令 → 5 域 32 命令</b></span>
+    </div>
+
+    <div class="kpis">
+      <div class="kpi">
+        <div class="v"><span class="old">94 条</span><span class="new">32 条</span></div>
+        <div class="k">对外暴露核心命令数（砍掉 66% 表面积）</div>
+      </div>
+      <div class="kpi">
+        <div class="v"><span class="old">19 组</span><span class="new">5 域</span></div>
+        <div class="k">正交顶层域：env / wf / kb / run / iam</div>
+      </div>
+      <div class="kpi">
+        <div class="v"><span class="old">13.8 KB</span><span class="new">&lt;1.2 KB</span></div>
+        <div class="k">首屏 --help 体积（降低 91%）</div>
+      </div>
+      <div class="kpi">
+        <div class="v"><span class="old">59 KB</span><span class="new">&lt;2.0 KB</span></div>
+        <div class="k">SKILL.md 常驻上下文（降低 96%）</div>
+      </div>
+      <div class="kpi">
+        <div class="v"><span class="old">13 / 36</span><span class="new">36 / 36</span></div>
+        <div class="k">schema 节点自动覆盖率（零手工同步）</div>
+      </div>
+      <div class="kpi">
+        <div class="v"><span class="old">5,727 行</span><span class="new">&lt;100 行</span></div>
+        <div class="k">入口文件体积（模块化按域拆分）</div>
+      </div>
+    </div>
+  </section>
+
+  <!-- 1. 防翻源码与最小上下文 -->
+  <h2 id="philosophy"><span class="n">01</span>核心哲学：彻底根治 LLM 翻源码 &amp; 最小上下文工程</h2>
+  <p>
+    LLM 翻源码本质是<b>信息成本博弈</b>：当 CLI 帮助不全、节点 schema 缺口大、参数静默失效时，读源码成了最优解。v2 通过四层纵深彻底反转成本结构：
+  </p>
+
+  <div class="grid g4" style="margin-top:14px">
+    <div class="card">
+      <div class="t"><span class="dot c"></span>1. 物理隔离：无源码可翻</div>
+      <div class="d"><code>bun build --compile</code> 分发单文件二进制 <code>fastgpt</code>，业务目录物理无源码；开发期隔离 CLI 源码仓与业务工作区。</div>
+    </div>
+    <div class="card">
+      <div class="t"><span class="dot g"></span>2. 自省层：比源码更短更准</div>
+      <div class="d">所有命令、管道 Stage、36 个节点全部由 Zod 单一事实来源定义。自动生成 <code>help</code> / <code>describe</code> / <code>schema</code>，coverage 100%。</div>
+    </div>
+    <div class="card">
+      <div class="t"><span class="dot a"></span>3. 严格反馈：消除试错恐惧</div>
+      <div class="d">零静默吞参（未知 flag 立即报错 + Levenshtein 纠错）；所有写管道支持 <code>--dry-run</code> / <code>--until</code> 零副作用预演。</div>
+    </div>
+    <div class="card">
+      <div class="t"><span class="dot v"></span>4. 渐进揭示：Token 极简预算</div>
+      <div class="d"><code>SKILL.md</code> 压至 &lt;2KB；全局支持 <code>--compact</code> / <code>--fields</code> / <code>stdin("-")</code>；工作流读取默认去噪省 55% token。</div>
+    </div>
+  </div>
+
+  <div class="card" style="margin-top:14px">
+    <div class="t" style="margin-bottom:8px"><span class="dot c"></span>典型端到端任务 Token 消耗对比（读线上工作流 → 修改节点 → 校验发布 → 运行验证）</div>
+    <div class="bar-row"><span>v1 常驻 + 帮帮 + 翻源码</span><div class="bar-track"><div class="bar-fill old" style="width:96%"></div></div><span class="mono" style="color:var(--red)">~34,500 tok</span></div>
+    <div class="bar-row"><span>v2 常驻 + 渐进自省</span><div class="bar-track"><div class="bar-fill new" style="width:9%"></div></div><span class="mono" style="color:var(--green)">~2,700 tok</span></div>
+    <div class="bar-row"><span>v1 多轮零散命令回包</span><div class="bar-track"><div class="bar-fill old" style="width:48%"></div></div><span class="mono" style="color:var(--amber)">~9,800 tok</span></div>
+    <div class="bar-row"><span>v2 主管道 + 摘要投影</span><div class="bar-track"><div class="bar-fill new" style="width:12%"></div></div><span class="mono" style="color:var(--green)">~2,200 tok</span></div>
+  </div>
+
+  <!-- 2. 主管道与派生子命令 -->
+  <h2 id="pipeline"><span class="n">02</span>核心创新：基于主命令的「主管道 → 派生原子子命令」架构</h2>
+  <p>
+    传统 CLI 要么把所有动作拆成几十条零散命令（Agent 来回拼装耗尽上下文），要么把流程写死成一条黑盒大命令（想单独重跑测试或预览时无从下手）。
+    v2 引入 <b><code>definePipeline()</code> 原语</b>：<b>一条主管道 = N 个强类型原子 Stage 的有序编排；每个 Stage 自动注册为独立可调用的派生子命令，且主管道原生支持 <code>--until</code> / <code>--skip</code> / <code>--only</code> 切片控制。</b>
+  </p>
+
+  <!-- Pipeline 1: wf ship -->
+  <div class="pipe-box">
+    <div class="pipe-head">
+      <span class="pill v">主管道 #1</span>
+      <span class="pipe-cmd">fastgpt wf ship &lt;file|-&gt; [--app &lt;id&gt; | --shadow]</span>
+      <span class="pipe-desc">工作流端到端交付管道（替代原 wf lint / check / build / update / publish / diff / check-run / verify）</span>
+    </div>
+    <div class="flow">
+      <div class="step c">
+        <div class="k">STAGE 1 · 离线</div>
+        <div class="n">wf lint</div>
+        <div class="x">规范化 + 静态契约校验（handle / ref / tagFilter / canEdit）</div>
+      </div>
+      <div class="arrow">→</div>
+      <div class="step i">
+        <div class="k">STAGE 2 · 只读触网</div>
+        <div class="n">wf check</div>
+        <div class="x">本实例 modelId / datasetId / tool 参数契约真实性校验</div>
+      </div>
+      <div class="arrow">→</div>
+      <div class="step a">
+        <div class="k">STAGE 3 · 写库发布</div>
+        <div class="n">wf push</div>
+        <div class="x">写草稿 + 发布版本（-m 摘要；无 --app 新建，有 --app 更新）</div>
+      </div>
+      <div class="arrow">→</div>
+      <div class="step i">
+        <div class="k">STAGE 4 · 落库核对</div>
+        <div class="n">wf diff</div>
+        <div class="x">提交 vs 落库分类 diff，抓服务端 migration 静默丢字段</div>
+      </div>
+      <div class="arrow">→</div>
+      <div class="step g">
+        <div class="k">STAGE 5 · 真实运行</div>
+        <div class="n">wf test</div>
+        <div class="x">复用 run 引擎真跑一次，抓未替换变量、空回答与节点耗时</div>
+      </div>
+      <div class="arrow">→</div>
+      <div class="step v">
+        <div class="k">STAGE 6 · 画布验证</div>
+        <div class="n">wf ui</div>
+        <div class="x">无头 Chrome CDP 画布渲染核验（指纹缓存 + fail-open）</div>
+      </div>
+    </div>
+    <div class="pipe-slice">
+      <span>切片与独立调用示例：</span>
+      <code>wf ship wf.json --shadow</code>（全流程影子验证并清理）
+      <code>wf ship wf.json --app &lt;id&gt; --skip ui</code>（更新并测试，跳过画布）
+      <code>wf ship wf.json --until check</code>（只跑到线上校验不写库）
+      <code>wf test &lt;appId&gt; -q "报销流程"</code>（单独提出来测！）
+    </div>
+  </div>
+
+  <!-- Pipeline 2: kb ingest -->
+  <div class="pipe-box">
+    <div class="pipe-head">
+      <span class="pill c">主管道 #2</span>
+      <span class="pipe-cmd">fastgpt kb ingest &lt;kbId&gt; &lt;target...&gt; [--manifest tags.xlsx]</span>
+      <span class="pipe-desc">知识库统一入库管道（替代原 8 条 ds add-file/batch/text/link/images/backup/qa/import-tagged + training）</span>
+    </div>
+    <div class="flow">
+      <div class="step c">
+        <div class="k">STAGE 1 · 零副作用计划</div>
+        <div class="n">kb plan</div>
+        <div class="x">识别文件/目录/图片/URL/manifest，校验标签维度与分库路由</div>
+      </div>
+      <div class="arrow">→</div>
+      <div class="step a">
+        <div class="k">STAGE 2 · 自动路由上传</div>
+        <div class="n">kb upload</div>
+        <div class="x">按类型自动分发 multipart / images / link / text / backup / QA</div>
+      </div>
+      <div class="arrow">→</div>
+      <div class="step i">
+        <div class="k">STAGE 3 · 批量打标</div>
+        <div class="n">kb tag set</div>
+        <div class="x">按 manifest 或 --pairs 批量写入文档标签，支持断点续传</div>
+      </div>
+      <div class="arrow">→</div>
+      <div class="step g">
+        <div class="k">STAGE 4 · 训练与召回</div>
+        <div class="n">kb wait</div>
+        <div class="x">轮询训练状态至 done=true，传 -q 时顺带跑一次 kb search 验召回</div>
+      </div>
+    </div>
+    <div class="pipe-slice">
+      <span>切片与独立调用示例：</span>
+      <code>kb ingest &lt;kbId&gt; ./docs --manifest tags.xlsx -q "年假"</code>（全自动入库+打标+等训练+验召回）
+      <code>kb plan &lt;kbId&gt; ./docs --manifest tags.xlsx</code>（只看导入计划）
+      <code>kb wait &lt;kbId&gt; &lt;docId&gt;</code>（单独等训练）
+    </div>
+  </div>
+
+  <!-- Pipeline 3: run -->
+  <div class="pipe-box">
+    <div class="pipe-head">
+      <span class="pill g">主管道 #3</span>
+      <span class="pipe-cmd">fastgpt run &lt;appId&gt; -q "问题" [--trace]</span>
+      <span class="pipe-desc">运行与可观测一体化（<code>wf test</code> 直接复用本管道作为断言引擎）</span>
+    </div>
+    <div class="flow">
+      <div class="step g">
+        <div class="k">STAGE 1 · 调用执行</div>
+        <div class="n">run &lt;appId&gt;</div>
+        <div class="x">调 OpenAPI /v1/chat/completions（SSE 解析 + 公网文件 + 变量）</div>
+      </div>
+      <div class="arrow">→</div>
+      <div class="step i">
+        <div class="k">STAGE 2 · 日志定位</div>
+        <div class="n">run logs</div>
+        <div class="x">按时间/错误/来源筛线上会话，支持 --error --trace 一步下钻</div>
+      </div>
+      <div class="arrow">→</div>
+      <div class="step v">
+        <div class="k">STAGE 3 · 节点轨迹</div>
+        <div class="n">run trace</div>
+        <div class="x">按参数个数自动下钻：2 参看会话消息，3 参看节点级耗时与报错</div>
+      </div>
+    </div>
+    <div class="pipe-slice">
+      <span>独立调用示例：</span>
+      <code>run &lt;appId&gt; -q "测试" --trace</code>（跑完直接附节点轨迹）
+      <code>run logs &lt;appId&gt; --error --trace</code>（一次拉出报错会话与出错节点）
+    </div>
+  </div>
+
+  <!-- 3. 全新 5 域语义树 -->
+  <h2 id="taxonomy"><span class="n">03</span>推翻重建后的正交语义树（5 域 + 元自省 = 32 条核心命令）</h2>
+  <p>全系统严格遵循同一套动词契约：<b><code>ls</code>（列表/全局搜索）· <code>get</code>（详情/导出）· <code>create</code> · <code>update</code> · <code>rm --confirm</code>（危险删除统一护栏）</b>。</p>
+
+  <div class="grid g3" style="margin-top:14px">
+    <div class="card">
+      <div class="t"><span class="dot c"></span>顶层元自省（4 条 · 全离线/只读）</div>
+      <div class="d">
+        <code>status [--deep]</code> — 环境健康 + 下一步状态机（合 start/doctor/info）<br>
+        <code>help [domain]</code> — &lt;1.2KB 极简路由<br>
+        <code>describe &lt;cmd&gt;</code> — 命令精确 JSON Schema + 管道 Stage 列表<br>
+        <code>schema [node]</code> — 36 节点 DSL 全量 Schema
+      </div>
+    </div>
+    <div class="card">
+      <div class="t"><span class="dot i"></span>env — 环境 / 账号 / 密钥 / 模型（6 条）</div>
+      <div class="d">
+        <code>env init</code> — 配置服务地址 + 登录<br>
+        <code>env login [--scan]</code> — 密码或扫码登录（支持非阻塞 split-flow）<br>
+        <code>env logout</code> — 清除当前账号会话<br>
+        <code>env account [ls|create|use|link|rm]</code> — 多客户隔离（<code>--clear</code> 取消）<br>
+        <code>env key [show|create]</code> — OpenAPI Key 隔离查看与创建<br>
+        <code>env model [ls|id|clear-cache]</code> — 模型列表与 24 位 modelId 缓存
+      </div>
+    </div>
+    <div class="card">
+      <div class="t"><span class="dot v"></span>wf — 工作流 / 应用 / 工具 / 插件（11 条）</div>
+      <div class="d">
+        <b>主管道：</b><code>wf ship &lt;file&gt;</code>（<code>--shadow|--app|--until|--skip</code>）<br>
+        <b>派生步骤：</b><code>wf lint</code> · <code>wf check</code> · <code>wf push</code> · <code>wf diff</code> · <code>wf test</code> · <code>wf ui</code><br>
+        <b>资源管理：</b><code>wf ls [--all] [--search]</code> · <code>wf get &lt;id&gt; [--raw]</code> · <code>wf rm &lt;id&gt; --confirm</code> · <code>wf scaffold &lt;tool|agent&gt;</code> · <code>wf share</code> · <code>wf plugin</code> · <code>wf clean</code>
+      </div>
+    </div>
+    <div class="card">
+      <div class="t"><span class="dot g"></span>kb — 知识库 / 文档 / 标签 / 同步（8 条）</div>
+      <div class="d">
+        <b>主管道：</b><code>kb ingest &lt;kbId&gt; &lt;target...&gt;</code>（<code>--manifest|--until|--skip</code>）<br>
+        <b>派生步骤：</b><code>kb plan</code> · <code>kb upload</code> · <code>kb tag [ls|create|set|check]</code> · <code>kb wait</code><br>
+        <b>库与文档：</b><code>kb ls [--all]</code> · <code>kb get|create|update|rm</code> · <code>kb doc [ls|data|retrain|sync|rm]</code> · <code>kb search</code> · <code>kb sync</code>（第三方库）
+      </div>
+    </div>
+    <div class="card">
+      <div class="t"><span class="dot a"></span>run — 运行与可观测（3 条）</div>
+      <div class="d">
+        <code>run &lt;appId&gt; -q "..." [--trace]</code> — 跑对话/工作流<br>
+        <code>run logs &lt;appId&gt; [--error] [--trace]</code> — 线上日志列表<br>
+        <code>run trace &lt;appId&gt; &lt;chatId&gt; [dataId]</code> — 会话消息 / 节点级轨迹
+      </div>
+    </div>
+    <div class="card">
+      <div class="t"><span class="dot r"></span>iam + dev — 权限与维护者工具（4 + 2 条）</div>
+      <div class="d">
+        <code>iam access &lt;kb|doc|app&gt; &lt;id&gt;</code> — 统一协作者 + <code>--self</code> + <code>--doc-perm</code><br>
+        <code>iam team</code> · <code>iam member</code> · <code>iam invite</code><br>
+        <span style="color:var(--tx3)">隐藏维护域：</span><code>dev calibrate [ruleset|nodes|dsl]</code> · <code>dev diffcheck &lt;appId&gt;</code>
+      </div>
+    </div>
+  </div>
+
+  <!-- 4. 收发 Schema 账本 -->
+  <h2 id="schemas"><span class="n">04</span>v2 关键命令与收发 Schema 全景账本</h2>
+  <p>点击任意命令展开 <b>Request Args/Flags Schema</b>、<b>底层 FastGPT API</b>、<b>Response JSON Schema</b>、<b>派生关系</b>与 <b>替代的 v1 旧命令</b>：</p>
+
+  <div class="toolbar">
+    <input id="cmdSearch" class="search" type="search" placeholder="搜索命令、派生 stage、API 或字段（如 ship / ingest / trace / tag）...">
+    <div class="tabs" id="domainTabs"></div>
+    <button class="tab" id="toggleAllBtn" type="button">全部展开</button>
+  </div>
+
+  <div class="cmd-list" id="cmdList"></div>
+
+  <!-- 5. 统一协议信封与退出码 -->
+  <h2 id="envelope"><span class="n">05</span>统一协议信封、错误注册表与退出码契约</h2>
+  <div class="grid g2">
+    <div class="card">
+      <div class="t"><span class="dot g"></span>成功信封（含管道 Stage 统一结构）</div>
+      <pre>{
+  <span class="key">"ok"</span>: <span class="kw">true</span>,
+  <span class="key">"pipeline"</span>: <span class="str">"wf ship"</span>,      <span class="cm">// 仅主管道返回：每个 stage 结果结构与单独调用 100% 一致</span>
+  <span class="key">"stages"</span>: {
+    <span class="key">"lint"</span>:  { <span class="key">"ok"</span>: <span class="kw">true</span>, <span class="key">"autoFixed"</span>: <span class="num">1</span>, <span class="key">"ms"</span>: <span class="num">12</span> },
+    <span class="key">"check"</span>: { <span class="key">"ok"</span>: <span class="kw">true</span>, <span class="key">"models"</span>: <span class="num">2</span>, <span class="key">"ms"</span>: <span class="num">180</span> },
+    <span class="key">"push"</span>:  { <span class="key">"ok"</span>: <span class="kw">true</span>, <span class="key">"appId"</span>: <span class="str">"67..."</span>, <span class="key">"versionName"</span>: <span class="str">"新增节点(1)"</span> },
+    <span class="key">"diff"</span>:  { <span class="key">"ok"</span>: <span class="kw">true</span>, <span class="key">"dropped"</span>: <span class="num">0</span>, <span class="key">"migrated"</span>: <span class="num">0</span> },
+    <span class="key">"test"</span>:  { <span class="key">"ok"</span>: <span class="kw">true</span>, <span class="key">"unresolvedVars"</span>: <span class="num">0</span>, <span class="key">"ms"</span>: <span class="num">1420</span> },
+    <span class="key">"ui"</span>:    { <span class="key">"ok"</span>: <span class="kw">true</span>, <span class="key">"verdict"</span>: <span class="str">"ok"</span>, <span class="key">"nodeCount"</span>: <span class="num">5</span> }
+  },
+  <span class="key">"_notice"</span>: { <span class="key">"code"</span>: <span class="str">"..."</span>, <span class="key">"message"</span>: <span class="str">"..."</span> },
+  <span class="key">"next"</span>: <span class="str">"fastgpt run 67... -q \"更多用例\""</span>
+}</pre>
+    </div>
+    <div class="card">
+      <div class="t"><span class="dot r"></span>错误信封（34 Subtypes + 拼写纠错 + Zod 路径）</div>
+      <pre>{
+  <span class="key">"ok"</span>: <span class="kw">false</span>,
+  <span class="key">"failedAt"</span>: <span class="str">"test"</span>,         <span class="cm">// 主管道失败时精准指出卡在哪个 stage，可直接单独重跑 wf test</span>
+  <span class="key">"error"</span>: {
+    <span class="key">"type"</span>: <span class="str">"config|auth|permission|validation|resource|platform|network|usage"</span>,
+    <span class="key">"subtype"</span>: <span class="str">"unknown_flag | model_id_unavailable | workflow_validate_failed | ..."</span>,
+    <span class="key">"message"</span>: <span class="str">"未知参数 --inlien-consts"</span>,
+    <span class="key">"hint"</span>: <span class="str">"你是不是想输入 --inline-consts？运行 fastgpt describe wf lint 查看合法参数"</span>,
+    <span class="key">"next_command"</span>: <span class="str">"fastgpt wf lint --inline-consts wf.json"</span>,
+    <span class="key">"action_required"</span>: <span class="str">"self | user | none"</span>,
+    <span class="key">"dead_end"</span>: <span class="kw">false</span>,
+    <span class="key">"details"</span>: { <span class="key">"invalidFields"</span>: [{ <span class="key">"path"</span>: <span class="str">"nodes.2.inputs.0"</span>, <span class="key">"message"</span>: <span class="str">"..."</span> }] }
+  }
+}</pre>
+    </div>
+  </div>
+
+  <table>
+    <thead>
+      <tr><th>退出码</th><th>Category</th><th>Agent 决策规则</th><th>覆盖典型场景</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>0</code></td><td><span class="pill g">success</span></td><td>继续下一步或交付</td><td>命令/管道全部 Stage 通过</td></tr>
+      <tr><td><code>1</code></td><td><span class="pill a">usage</span></td><td><code>self</code>：按拼写建议或 <code>describe</code> 修正</td><td>未知 flag、缺必填参数、未知节点类型、文件不存在</td></tr>
+      <tr><td><code>2</code></td><td><span class="pill a">validation</span></td><td><code>self</code>：按 <code>invalidFields[].path</code> 修复</td><td>DSL 校验失败、handle/ref/branch/tagFilter 错误、画布渲染失败</td></tr>
+      <tr><td><code>10</code></td><td><span class="pill c">config</span></td><td><code>user</code>：询问部署版本/地址后 <code>env init</code></td><td>未配置服务地址、误填官网域名（fastgpt.cn）</td></tr>
+      <tr><td><code>11</code></td><td><span class="pill i">auth</span></td><td><code>user</code>：引导 <code>env login</code> / <code>--scan</code></td><td>未登录、Cookie 过期、缺少 OpenAPI Key、扫码超时</td></tr>
+      <tr><td><code>12</code></td><td><span class="pill v">permission</span></td><td><code>user</code>：需团队管理员授权或商业版能力</td><td>未开启文档级权限、无商业版标签接口</td></tr>
+      <tr><td><code>13</code></td><td><span class="pill a">resource</span></td><td><code>self</code>：用 <code>ls</code> 重查 ID</td><td>应用/知识库/文档/标签不存在、把文件夹当普通知识库</td></tr>
+      <tr><td><code>14</code></td><td><span class="pill r">platform</span></td><td><code>user</code> + <code>dead_end</code>：立即停手汇报</td><td>团队无可用 modelId、未发布应用、文档训练未完成</td></tr>
+      <tr><td><code>15</code></td><td><span class="pill r">network</span></td><td>检查地址、超时或 <code>NO_PROXY</code></td><td>连接超时、代理拦截 502 空响应</td></tr>
+    </tbody>
+  </table>
+
+  <!-- 6. TS + Bun 架构 -->
+  <h2 id="arch"><span class="n">06</span>TypeScript + Bun 架构与 <code>definePipeline()</code> 核心原语</h2>
+  <div class="layers">
+    <div class="layer">
+      <div class="head"><span class="idx">L1</span><span class="nm">单文件入口与全局协议 (src/index.ts · &lt;100 行)</span><span class="tag">bun build --compile</span></div>
+      <div class="body">
+        <div class="slot"><div class="h">全局 Flag 预处理</div><div class="s">优先处理 <code>-v</code>/<code>-h</code>/<code>--account</code>/<code>--compact</code>/<code>--fields</code>/<code>--schema</code>。</div></div>
+        <div class="slot"><div class="h">统一分发与门控</div><div class="s">按 Registry 匹配命令；自动执行 <code>offline</code> 白名单、<code>blockedBy</code> 阻断与 401 重试。</div></div>
+        <div class="slot"><div class="h">双模输出与字段投影</div><div class="s"><code>emit()</code> 统一处理 <code>--fields</code> 裁剪、<code>--compact</code> 压缩、进度走 stderr、数据走 stdout。</div></div>
+      </div>
+    </div>
+    <div class="layer">
+      <div class="head"><span class="idx">L2</span><span class="nm">自省引擎与管道编排 (src/core/command.ts · pipeline.ts · args.ts)</span><span class="tag">Zod Single Source of Truth</span></div>
+      <div class="body">
+        <div class="slot"><div class="h">defineCommand()</div><div class="s">声明单个原子命令的 args/flags/output Zod Schema，自动派生 <code>help</code> / <code>describe</code> / MCP Tool。</div></div>
+        <div class="slot"><div class="h">definePipeline()</div><div class="s">将多个原子命令串成主管道，自动注入 <code>--until</code> / <code>--skip</code> / <code>--only</code> 并把每个 Stage 暴露为独立子命令。</div></div>
+        <div class="slot"><div class="h">类型感知参数解析</div><div class="s">彻底解决 v1 布尔 flag 吃位置参数、不支持 <code>--k=v</code>、静默吞未知 flag 等 P0 Bug。</div></div>
+      </div>
+    </div>
+    <div class="layer">
+      <div class="head"><span class="idx">L3</span><span class="nm">5 大正交业务域 (src/domains/*.ts)</span><span class="tag">env / wf / kb / run / iam / dev</span></div>
+      <div class="body">
+        <div class="slot"><div class="h">domains/meta.ts &amp; env.ts</div><div class="s"><code>status</code> / <code>help</code> / <code>describe</code> / <code>schema</code> + <code>env *</code>（账号/认证/密钥/模型）。</div></div>
+        <div class="slot"><div class="h">domains/wf.ts &amp; run.ts</div><div class="s"><code>wf ship</code> 管道 + 6 派生步骤 + 资源管理；<code>run</code> 对话与轨迹引擎（供 <code>wf test</code> 直接复用）。</div></div>
+        <div class="slot"><div class="h">domains/kb.ts &amp; iam.ts</div><div class="s"><code>kb ingest</code> 管道 + 4 派生步骤 + 库/文档/第三方同步；<code>iam</code> 统一权限管理。</div></div>
+      </div>
+    </div>
+    <div class="layer">
+      <div class="head"><span class="idx">L4</span><span class="nm">DSL 节点注册表与校验引擎 (src/dsl/*)</span><span class="tag">36/36 节点自动同步</span></div>
+      <div class="body">
+        <div class="slot"><div class="h">defineNode() 注册表</div><div class="s">36 节点构造器与 Zod Schema 合二为一，彻底消除 <code>schema</code> 漏节点与 <code>buildFromDsl</code> 冒号正则误伤。</div></div>
+        <div class="slot"><div class="h">validate / diff / tag-filter</div><div class="s">离线规范化、标签过滤契约校验、提交 vs 落库 diff、语义化中文版本摘要。</div></div>
+        <div class="slot"><div class="h">MCP 零成本适配口</div><div class="s">同一份 Command Registry 可直接映射为 MCP stdio Tool Server（第二阶段即插即用）。</div></div>
+      </div>
+    </div>
+    <div class="layer">
+      <div class="head"><span class="idx">L5</span><span class="nm">基础设施层 (src/infra/*)</span><span class="tag">HTTP · Account · Auth · CDP</span></div>
+      <div class="body">
+        <div class="slot"><div class="h">统一 HTTP / Multipart</div><div class="s">全请求默认 <code>AbortSignal.timeout</code>、代理旁路 <code>NO_PROXY</code>、单/多文件统一上传与 502 归一化。</div></div>
+        <div class="slot"><div class="h">安全多账号隔离</div><div class="s">禁止 <code>.</code>/<code>..</code> 路径穿越、延迟建目录（拼错账号不留空壳）、凭据 <code>0600</code>、密码无回显。</div></div>
+        <div class="slot"><div class="h">唯一 CDP 引擎</div><div class="s"><code>env login --scan</code> 与 <code>wf ui</code> / <code>dev diffcheck</code> 共用（修复私有化域名匹配、15s 超时与 <code>ws.close</code> 清理）。</div></div>
+      </div>
+    </div>
+  </div>
+
+  <h3>核心代码范式：definePipeline() 一次定义，主管道 + 派生子命令同源</h3>
+  <pre><span class="kw">import</span> { definePipeline } <span class="kw">from</span> <span class="str">'../core/pipeline.ts'</span>;
+<span class="kw">import</span> { wfLint, wfCheck, wfPush, wfDiff, wfTest, wfUi } <span class="kw">from</span> <span class="str">'./wf-stages.ts'</span>;
+
+<span class="cm">// 1. 每个 stage 本身就是标准 defineCommand()，可直接独立调用：fastgpt wf test &lt;appId&gt; -q "..."</span>
+<span class="cm">// 2. definePipeline() 将它们编排为主管道，并自动注入 --until / --skip / --only / --shadow</span>
+<span class="kw">export const</span> wfShip = definePipeline({
+  <span class="key">name</span>: <span class="str">'wf ship'</span>,
+  <span class="key">group</span>: <span class="str">'wf'</span>,
+  <span class="key">summary</span>: <span class="str">'工作流端到端交付管道：lint → check → push → diff → test → ui'</span>,
+  <span class="key">stages</span>: [
+    { <span class="key">id</span>: <span class="str">'lint'</span>,  <span class="key">cmd</span>: wfLint,  <span class="key">required</span>: <span class="kw">true</span> },
+    { <span class="key">id</span>: <span class="str">'check'</span>, <span class="key">cmd</span>: wfCheck, <span class="key">required</span>: <span class="kw">true</span> },
+    { <span class="key">id</span>: <span class="str">'push'</span>,  <span class="key">cmd</span>: wfPush,  <span class="key">mutating</span>: <span class="kw">true</span> },
+    { <span class="key">id</span>: <span class="str">'diff'</span>,  <span class="key">cmd</span>: wfDiff },
+    { <span class="key">id</span>: <span class="str">'test'</span>,  <span class="key">cmd</span>: wfTest },
+    { <span class="key">id</span>: <span class="str">'ui'</span>,    <span class="key">cmd</span>: wfUi,    <span class="key">failOpen</span>: <span class="kw">true</span> },
+  ],
+  <span class="cm">// 任一 stage 失败立即短路，输出 failedAt + 独立复现该步骤的 next_command（如 fastgpt wf test ...）</span>
+  <span class="key">onShadowCleanup</span>: <span class="kw">async</span> (ctx) =&gt; ctx.shadowAppId &amp;&amp; <span class="kw">await</span> deleteApp(ctx.shadowAppId),
+});</pre>
+
+  <!-- 7. 版本管理与 DSL 自动更新版本隔离 -->
+  <h2 id="versioning"><span class="n">07</span>应用版本管理 &amp; DSL 按实例版本隔离与自动更新</h2>
+  <p>
+    解决 v1 的两大短板：① 应用版本只能看不能比/不能回滚；② 校验与 <code>schema</code> 全局硬编码 <code>4.17.3</code>，多客户跨版本（如 <code>4.15.x</code> 私有化 vs <code>4.17.3</code> SaaS）串味且平台升级需手动同步。
+  </p>
+
+  <div class="grid g2" style="margin-top:14px">
+    <div class="card">
+      <div class="t"><span class="dot v"></span>应用/工作流版本管理（<code>wf ver</code>）</div>
+      <div class="d">
+        <code>wf ver ls &lt;appId&gt;</code> — 草稿 / 线上最新 / 历史版本清单（含中文语义摘要 + 结构指纹）<br>
+        <code>wf ver diff &lt;appId&gt; &lt;v1&gt; [v2]</code> — 对比任意两版或草稿与线上版的节点/参数/连线差异<br>
+        <code>wf ver rollback &lt;appId&gt; &lt;verId&gt; --confirm</code> — 一键回滚历史版本并发布<br>
+        <code>wf ver publish &lt;appId&gt; [-m "..."]</code> — 直接发布当前草稿
+      </div>
+    </div>
+    <div class="card">
+      <div class="t"><span class="dot c"></span>DSL 版本隔离与自动更新（<code>env dsl</code>）</div>
+      <div class="d">
+        <code>env dsl status</code> — 查看当前账号实例版本、活跃快照、漂移状态与自动更新开关<br>
+        <code>env dsl sync [--force]</code> — 立即从目标实例前端 chunk 抽取并写入 <code>dsl/&lt;ver&gt;/</code><br>
+        <code>env dsl diff &lt;v1&gt; &lt;v2&gt;</code> — 对比两个平台版本的节点与枚举变化<br>
+        <code>env dsl use &lt;ver&gt;</code> — 切换/锁定目标 DSL 版本（支持 <code>--auto-sync on|off</code>）
+      </div>
+    </div>
+  </div>
+
+  <div class="grid g2" style="margin-top:12px">
+    <div class="card">
+      <div class="t"><span class="dot g"></span>二维隔离目录（账号 × 实例版本）</div>
+      <pre>~/.fastgpt/accounts/&lt;account&gt;/
+├── config.json           <span class="cm"># base / systemVersion / edition / dslAutoSync</span>
+└── dsl/
+    ├── active.json       <span class="cm"># 指向当前生效版本（如 "4.17.3"）</span>
+    ├── 4.17.3/
+    │   ├── snapshot.json <span class="cm"># 节点模板 + FlowNodeType/IOValueType/InputType 枚举</span>
+    │   └── meta.json     <span class="cm"># pulledAt / sourceBase / sha256</span>
+    └── 4.15.2/           <span class="cm"># 历史版本完整保留，切换/对比零损耗</span></pre>
+    </div>
+    <div class="card">
+      <div class="t"><span class="dot a"></span>无感自动同步 + 双层能力覆盖</div>
+      <div class="d">
+        <b>① 自动触发：</b><code>env login</code> / <code>status</code> / <code>wf check</code> 获取远端 <code>systemVersion</code>，发现 <code>remote !== active</code> 时自动拉取新快照至 <code>dsl/&lt;remote&gt;/</code>，不覆盖旧版，并在 <code>_notice</code> 汇报变更摘要。<br>
+        <b>② 优雅降级：</b>若前端重构导致抽取失败，自动回退内置基线并打 <code>dsl_snapshot_stale</code> 警告，不阻断业务。<br>
+        <b>③ 双层合并：</b><code>schema</code> 与 <code>wf lint/check</code> = <b>内置基线 + 当前账号 <code>dsl/active</code> 覆盖层</b>，切到老版本账号自动屏蔽新版本才有的节点/特性。
+      </div>
+    </div>
+  </div>
+
+  <!-- 8. v1 -> v2 映射与路线图 -->
+  <h2 id="migration"><span class="n">08</span>v1 → v2 命令合并对照 &amp; 重构实施路线图</h2>
+  <table>
+    <thead>
+      <tr><th>v1 旧命令（94 条杂乱分散）</th><th>v2 新命令（32 条正交 + 派生管道）</th><th>收益</th></tr>
+    </thead>
+    <tbody>
+      <tr><td><code>start</code> + <code>doctor</code> + <code>info</code></td><td><code>status [--deep]</code></td><td>3 → 1，统一环境感知与健康自检入口</td></tr>
+      <tr><td><code>init</code> / <code>auth *</code> / <code>account *</code> / <code>apikey *</code> / <code>model *</code></td><td><code>env init|login|logout|account|key|model</code></td><td>18 → 6，底座配置全部归口 <code>env</code></td></tr>
+      <tr><td><code>wf lint|validate|check|build|update|publish|diff|check-run|verify</code></td><td><code>wf ship</code>（主管道）→ 派生 <code>lint|check|push|diff|test|ui</code></td><td>9 → 1 主管道 + 6 原子步骤，支持切片与独立复测</td></tr>
+      <tr><td><code>app list</code> + <code>find</code> / <code>app detail</code> + <code>wf get</code> / <code>tool new</code> + <code>agent new</code></td><td><code>wf ls [--all]</code> / <code>wf get [--raw]</code> / <code>wf scaffold &lt;tool|agent&gt;</code></td><td>消除 <code>app</code> 与 <code>wf</code> 割裂，与 <code>kb ls --all</code> 对称</td></tr>
+      <tr><td><code>ds add-file|batch|text|link|images|backup|qa|import-tagged</code> + <code>training</code></td><td><code>kb ingest</code>（主管道）→ 派生 <code>plan|upload|tag|wait</code></td><td>9 → 1 主管道 + 4 原子步骤，自动按输入类型路由</td></tr>
+      <tr><td><code>ds del</code>（删文档）vs <code>ds delete</code>（删整库）</td><td><code>kb doc rm &lt;docId&gt;</code> vs <code>kb rm &lt;kbId&gt; --confirm</code></td><td>彻底拆除「一字之差删整库」脚雷</td></tr>
+      <tr><td><code>ds api-info|api-config|api-files|api-import|api-sync</code></td><td>并入 <code>kb get</code> / <code>kb update</code> / <code>kb sync</code></td><td>5 → 1，第三方库配置与普通库统一</td></tr>
+      <tr><td><code>ds perm</code> + <code>ds permission</code> + <code>perm dataset|collection|app</code></td><td><code>iam access &lt;kb|doc|app&gt; &lt;id&gt;</code></td><td>5 → 1，消灭三胞胎命名混淆</td></tr>
+      <tr><td><code>chat run|logs|records|trace</code></td><td><code>run &lt;appId&gt;</code> / <code>run logs</code> / <code>run trace</code></td><td>与 <code>wf test</code> 共用底层运行引擎</td></tr>
+      <tr><td><code>wf ruleset|nodes|diffcheck</code> + <code>dsl pull</code></td><td>隐藏 <code>dev calibrate</code> / <code>dev diffcheck</code></td><td>维护者工具退出业务首屏，不占 Agent 上下文</td></tr>
+    </tbody>
+  </table>
+
+    <div class="grid g4" style="margin-top:16px">
+    <div class="card" style="border-color:#1f6048;background:#0c221d">
+      <div class="t"><span class="pill g">M0 ✓ 已完成</span> 内核与基础设施</div>
+      <div class="d">
+        已在 <code>v2/</code> 落地并通过 <b>17/17 单测</b>、<code>tsc --noEmit</code> 与 <code>bun build --compile</code> 单文件二进制验证（<code>v2/dist/fastgpt</code>）：<br>
+        · <code>core/</code>：<code>errors.ts</code>、<code>output.ts</code>、<code>args.ts</code>、<code>command.ts</code>、<code>pipeline.ts</code>、<code>schema-gen.ts</code><br>
+        · <code>infra/</code>：<code>account.ts</code>（防穿越+延迟建目录）、<code>net-env.ts</code>、<code>dsl-store.ts</code>（版本隔离+自动同步）、<code>client.ts</code>、<code>browser.ts</code>（唯一 CDP）<br>
+        · <code>domains/</code>：<code>help</code> / <code>describe</code> / <code>status</code> / <code>env account</code> / <code>env dsl</code>
+      </div>
+    </div>
+    <div class="card" style="border-color:#1f6048;background:#0c221d">
+      <div class="t"><span class="pill g">M1 ✓ 已完成</span> 补全 env 域与认证</div>
+      <div class="d">
+        已全部落地并通过 <b>23/23 单测</b>（含 <code>tsc --noEmit</code> 与单文件二进制验证）：<br>
+        · <code>infra/</code>：<code>auth.ts</code>（私有化域名扫码 + 密码无回显 + 官网纠错）、<code>blocker.ts</code>、<code>model-catalog.ts</code>、<code>dsl-puller.ts</code><br>
+        · <code>domains/env.ts</code>：完整落地 <code>env init</code> / <code>login</code> / <code>logout</code> / <code>account</code> / <code>key</code> / <code>model</code> / <code>dsl sync</code><br>
+        · <code>index.ts</code>：接入由 <code>defineCommand</code> 声明驱动的 <code>offline</code> 鉴权门控与 <code>blockedBy</code> 强制停止层
+      </div>
+    </div>
+    <div class="card" style="border-color:#1f6048;background:#0c221d">
+      <div class="t"><span class="pill g">M2 ✓ 已完成</span> DSL 引擎 + wf / run 域</div>
+      <div class="d">
+        已全部落地并通过 <b>30/30 单测（181 assertions）</b>与单文件二进制验证：<br>
+        · <code>dsl/nodes.ts</code> &amp; <code>validate.ts</code>：36 节点统一注册表（<code>schema</code> 100% 离线覆盖 + 版本快照双层校验 + 精准 <code>refFields</code> 不误伤模型名）<br>
+        · <code>domains/run.ts</code>：<code>run</code> / <code>run logs</code> / <code>run trace</code>（按参数个数自动下钻）<br>
+        · <code>domains/wf.ts</code>：<code>wf ship</code> 6 阶段主管道 + 6 派生原子子命令（<code>lint/check/push/diff/test/ui</code>）+ <code>wf ver</code> 版本管理（<code>ls/diff/rollback/publish</code>）+ <code>wf ls/get/rm</code>
+      </div>
+    </div>
+    <div class="card" style="border-color:#1f6048;background:#0c221d">
+      <div class="t"><span class="pill g">M3 ✓ 已完成</span> kb / iam / dev + 交付</div>
+      <div class="d">
+        全部 6 域已落地并通过 <b>35/35 单测（191 assertions）</b>与单文件二进制验证（<code>v2/dist/fastgpt</code>）：<br>
+        · <code>domains/kb.ts</code>：<code>kb ingest</code> 4 阶段主管道（<code>plan/upload/tag/wait</code>）+ <code>kb ls/get/rm/doc/search</code><br>
+        · <code>domains/iam.ts</code> &amp; <code>dev.ts</code>：统一 <code>iam access/member</code> + 隐藏维护域 <code>dev calibrate</code><br>
+        · <code>v2/SKILL.md</code>：瘦身至 &lt;2KB（较 v1 59KB 缩减 96%+）；首屏 <code>-h</code> &lt;1.5KB（较 v1 13.8KB 缩减 90%）
+      </div>
+    </div>
+  </div>
+
+  <div class="footer">
+    <span>fastgpt-cli v2 Architecture &amp; Pipeline Blueprint</span>
+    <span>TypeScript + Bun · Pipeline-Derived Subcommands · Zero-Source Binary Distribution</span>
+  </div>
+
+</div>
+
+<script>
+const COMMANDS = [
+  // ===== meta =====
+  {
+    domain: 'meta',
+    name: 'help / describe / status / schema',
+    badge: 'meta',
+    replaces: 'help / start / doctor / info / schema',
+    summary: '四条极简元命令：路由导航 (<1.2KB)、命令与管道自省、环境状态机、36 节点全量 Schema',
+    apis: ['离线为主（status 触网探测 /api/common/system/getInitData & tokenLogin）'],
+    req: `{
+  "help":     { "pos": ["domain?"] },
+  "describe": { "pos": ["cmd"], "note": "输出 Zod JSON Schema + 若为主管道则列出所有派生 Stage" },
+  "status":   { "--deep": "boolean (展开配额/应用/知识库明细)" },
+  "schema":   { "pos": ["nodeType?"], "--json-schema": "boolean" }
+}`,
+    res: `{
+  // describe "wf ship"
+  "cmd": "wf ship", "kind": "pipeline",
+  "stages": ["lint", "check", "push", "diff", "test", "ui"],
+  "derivedCommands": ["wf lint", "wf check", "wf push", "wf diff", "wf test", "wf ui"],
+  "sliceFlags": ["--until <stage>", "--skip <s1,s2>", "--only <s1,s2>"],
+  "flagsSchema": { "app": "string?", "shadow": "boolean", "m": "string?" }
+}`,
+    v2: 'Agent 只需记住这 4 条元命令，按需自省即可 100% 掌握全部能力，绝不需要翻源码。'
+  },
+
+  // ===== env =====
+  {
+    domain: 'env',
+    name: 'env init / env login / env logout',
+    badge: 'env',
+    replaces: 'init / auth login / auth scan / auth whoami / auth logout',
+    summary: '配置服务地址、密码/扫码登录（支持 Agent 非阻塞 split-flow 与私有化部署域名）',
+    apis: ['/api/common/system/getInitData', '/api/support/user/account/preLogin', '/api/support/user/account/loginByPassword', '/api/support/user/account/tokenLogin'],
+    req: `{
+  "env init":  { "--preset": "cn|global|local", "--base": "url", "--user": "string", "--pass": "string" },
+  "env login": { "--user": "string", "--pass": "string", "--scan": "boolean", "--no-wait": "boolean", "--wait": "boolean", "--session-id": "string" }
+}`,
+    res: `{
+  "ok": true, "account": "cloud", "base": "https://cloud.fastgpt.cn",
+  "user": { "username": "...", "teamId": "..." },
+  "modelCacheWarmed": 4, "next": "fastgpt status"
+}`,
+    v2: '修复私有化部署扫码必败 Bug（按 base hostname 匹配）；交互密码无回显；复用唯一 browser.ts CDP 引擎。'
+  },
+  {
+    domain: 'env',
+    name: 'env account / env key / env model',
+    badge: 'env',
+    replaces: 'account list|current|use|unuse|link|unlink|create|remove / apikey show|create / model list|id|clear-cache',
+    summary: '多客户凭据隔离、OpenAPI Key 来源审计与 24 位 modelId 账号级缓存',
+    apis: ['/api/support/openapi/create', '/api/core/ai/model/list', '/api/core/app/listV2'],
+    req: `{
+  "env account": { "action": "ls|create|use|link|rm", "pos": ["name?"], "--clear": "boolean", "--preset": "cn|global|local", "--base": "url" },
+  "env key":     { "action": "show|create", "--name": "string" },
+  "env model":   { "action": "ls|id|clear-cache", "--type": "llm|embedding|...", "--refresh": "boolean" }
+}`,
+    res: `{
+  "ok": true, "active": "cloud",
+  "current": { "name": "cloud", "source": "arg|env|project|active|default" },
+  "accounts": [{ "name": "cloud", "base": "https://cloud.fastgpt.cn", "login": true }]
+}`,
+    v2: '账号名防 .. 路径穿越、延迟建目录（拼错不留空壳）；用 --clear 取代 unuse/unlink；key 输出自动脱敏。'
+  },
+
+  // ===== wf =====
+  {
+    domain: 'wf',
+    name: 'wf ship [主管道] → lint | check | push | diff | test | ui',
+    badge: 'pipeline',
+    replaces: 'wf lint / wf validate / wf check / wf build / wf update / wf publish / wf diff / wf check-run / wf verify',
+    summary: '工作流交付主管道，6 个原子 Stage 均可独立调用或用 --until / --skip / --only 精确切片',
+    apis: ['/api/core/app/create', '/api/core/app/version/publish', '/api/core/app/detail', '/api/v1/chat/completions', '/api/core/app/del'],
+    req: `{
+  "wf ship":  { "pos": ["file|-"], "--app": "appId?", "--shadow": "boolean", "--until": "stage", "--skip": "s1,s2", "--only": "s1", "-m": "版本说明", "-q": "测试提问", "--vars": "JSON" },
+  "wf lint":  { "pos": ["file|-"], "--fix": "out.json", "--inline-consts": "boolean" },
+  "wf check": { "pos": ["file|-"], "--app": "appId?", "--refresh-model": "boolean" },
+  "wf push":  { "pos": ["file|-"], "--app": "appId?", "-m": "版本说明", "--draft": "boolean", "--new": "boolean" },
+  "wf diff":  { "pos": ["appId", "file|-"] },
+  "wf test":  { "pos": ["appId"], "-q": "测试提问", "--vars": "JSON", "--verbose": "boolean" },
+  "wf ui":    { "pos": ["appId"], "--no-cache": "boolean" }
+}`,
+    res: `{
+  "ok": true, "pipeline": "wf ship", "appId": "67...", "shadowCleaned": true,
+  "stages": {
+    "lint":  { "ok": true, "autoFixed": 1 },
+    "check": { "ok": true, "modelsVerified": 2, "datasetsVerified": 1 },
+    "push":  { "ok": true, "versionName": "新增节点(datasetSearch)" },
+    "diff":  { "ok": true, "dropped": 0, "migrated": 0 },
+    "test":  { "ok": true, "unresolvedVars": 0, "answerPreview": "..." },
+    "ui":    { "ok": true, "verdict": "ok", "nodeCount": 5 }
+  }
+}`,
+    v2: '9 条历史命令收敛为 1 条主管道 + 6 条原子派生子命令；任一 Stage 失败直接给出独立复现命令（如 fastgpt wf test <id>）。'
+  },
+  {
+    domain: 'wf',
+    name: 'wf ls / get / rm / scaffold / share / plugin / clean',
+    badge: 'wf',
+    replaces: 'app list|detail|create|delete|share / find / wf get / wf versions / tool new / agent new / plugin list|schema / clean',
+    summary: '统一工作流/应用/工具/Agent/插件的资源管理（彻底消除 app 与 wf 割裂）',
+    apis: ['/api/core/app/listV2', '/api/core/app/detail', '/api/core/app/del', '/api/support/outLink/*', '/api/core/plugin/team/tool/*'],
+    req: `{
+  "wf ls":       { "--all": "boolean (跨目录)", "--search": "词", "--type": "simple|advanced|plugin|toolSet" },
+  "wf get":      { "pos": ["appId"], "--raw": "boolean (默认去噪省55% token)", "--out": "file.json" },
+  "wf rm":       { "pos": ["appId"], "--confirm": "boolean (强制防误删)" },
+  "wf scaffold": { "pos": ["tool|agent"], "--name": "string", "--params": "a,b", "--tools": "id1,id2", "--ship": "boolean" },
+  "wf share":    { "action": "ls|create|rm", "--app": "id", "--type": "share|iframe|apikey" },
+  "wf plugin":   { "action": "ls|schema", "pos": ["toolId?"], "--search": "词" },
+  "wf clean":    { "--confirm": "boolean" }
+}`,
+    res: `{
+  // wf get (默认去噪模式，可直接管道喂给 wf ship -)
+  "ok": true, "appId": "67...", "name": "合同审核", "type": "advanced",
+  "nodes": [...], "edges": [...], "chatConfig": { "variables": [...] }
+}`,
+    v2: 'app list + find 合并为 wf ls --all --search，与 kb ls --all 完全对称；wf get 默认去 UI 坐标噪声，支持管道直连 wf ship -。'
+  },
+
+  // ===== kb =====
+  {
+    domain: 'kb',
+    name: 'kb ingest [主管道] → plan | upload | tag | wait',
+    badge: 'pipeline',
+    replaces: 'ds add-file / add-batch / add-text / add-link / add-images / add-backup / add-qa / import-tagged / training / ds tag *',
+    summary: '知识库统一入库管道：自动识别输入类型并串联计划 → 上传 → 打标 → 等训练与召回验证',
+    apis: ['/api/core/dataset/collection/create/*', '/api/proApi/core/dataset/tag/*', '/api/core/dataset/collection/trainingDetail', '/api/core/dataset/searchTest'],
+    req: `{
+  "kb ingest": { "pos": ["kbId", "target..."], "--manifest": "xlsx|csv|json", "--text": "string", "--qa": "file", "--until": "stage", "--skip": "s1", "-q": "召回测试词" },
+  "kb plan":   { "pos": ["kbId", "target..."], "--manifest": "xlsx|csv|json" },
+  "kb upload": { "pos": ["kbId", "target..."], "--chunk-size": "number", "--concurrency": "3", "--mode": "backup|template" },
+  "kb tag":    { "action": "ls|create|set|check", "pos": ["kbId", "docId?"], "--tag": "名", "--value": "值", "--pairs": "A=B", "--filter": "JSON" },
+  "kb wait":   { "pos": ["kbId", "docId..."], "--timeout": "180", "-q": "召回测试词" }
+}`,
+    res: `{
+  "ok": true, "pipeline": "kb ingest", "kbId": "67...",
+  "stages": {
+    "plan":   { "ok": true, "files": 12, "routes": 1, "missingTags": [] },
+    "upload": { "ok": true, "imported": 12, "skipped": 0, "failed": 0 },
+    "tag":    { "ok": true, "tagged": 12 },
+    "wait":   { "ok": true, "done": true, "elapsedSec": 18 }
+  }
+}`,
+    v2: '9 条零散 ds add-* 命令合并为 1 条 kb ingest 主管道 + 4 条派生步骤，按输入特征（文件/目录/图片/URL/--text/--qa）自动路由。'
+  },
+  {
+    domain: 'kb',
+    name: 'kb ls / get / create / update / rm / doc / search / sync',
+    badge: 'kb',
+    replaces: 'ds list|detail|create|update|delete|collections|data|retrain|sync|del|search|api-*',
+    summary: '知识库、文档集合（kb doc）、召回检索与第三方库同步，拆清库级与文档级删除护栏',
+    apis: ['/api/core/dataset/*', '/api/core/dataset/collection/*', '/api/core/dataset/data/v2/list', '/api/core/dataset/apiDataset/list'],
+    req: `{
+  "kb ls":     { "--all": "boolean", "--search": "词", "--parent": "folderId" },
+  "kb rm":     { "pos": ["kbId"], "--confirm": "boolean (删整库强制确认)" },
+  "kb doc":    { "action": "ls|data|retrain|sync|rm", "pos": ["kbId|docId"], "--tag": "K=V", "--search": "词" },
+  "kb search": { "pos": ["kbId", "query"], "--limit": "number", "--similarity": "number" },
+  "kb sync":   { "pos": ["kbId"], "--list": "boolean", "--file-id": "string", "--depth": "3" }
+}`,
+    res: `{
+  "ok": true, "total": 9,
+  "list": [{ "_id": "67...", "name": "法务制度库", "type": "dataset", "path": "法务/法务制度库" }]
+}`,
+    v2: '彻底拆掉 ds del vs ds delete 脚雷；第三方库配置并入 kb get/update，远端文件/导入/增量同步统一归入 kb sync。'
+  },
+
+  // ===== run =====
+  {
+    domain: 'run',
+    name: 'run <appId> / run logs / run trace',
+    badge: 'pipeline',
+    replaces: 'chat run / chat logs / chat records / chat trace',
+    summary: '对话执行与线上可观测一体化（wf test 底层复用本引擎，run trace 按参数个数自动下钻）',
+    apis: ['/api/v1/chat/completions', '/api/core/app/logs/list', '/api/core/chat/record/getRecords_v2', '/api/core/chat/record/getResData'],
+    req: `{
+  "run":       { "pos": ["appId"], "-q": "问题", "--file": "公网URL,...", "--vars": "JSON", "--trace": "boolean" },
+  "run logs":  { "pos": ["appId"], "--days": "7", "--size": "20", "--error": "boolean", "--trace": "boolean" },
+  "run trace": { "pos": ["appId", "chatId", "dataId?"], "--verbose": "boolean" }
+}`,
+    res: `{
+  "ok": true, "appId": "67...", "chatId": "...", "dataId": "...",
+  "answer": "...", "totalSec": 2.12,
+  "slowest": { "node": "n_chat", "type": "chatNode", "sec": 1.74 },
+  "failures": []
+}`,
+    v2: 'run logs --error --trace 一步把报错会话与出错节点打包返回；run trace 传 2 参看会话消息、3 参看节点轨迹。'
+  },
+
+  // ===== iam & dev =====
+  {
+    domain: 'iam',
+    name: 'iam access / team / member / invite',
+    badge: 'iam',
+    replaces: 'perm dataset|collection|app|member|team|invite / ds perm / ds permission',
+    summary: '统一资源协作者（1管理+2写+4读）、文档权限开关、成员与邀请链接管理',
+    apis: ['/api/proApi/core/*/collaborator/*', '/api/proApi/support/user/team/*'],
+    req: `{
+  "iam access": { "pos": ["kb|doc|app", "id"], "--set": "tmbId:6 (可重复传多次)", "--del": "tmbId", "--self": "boolean", "--doc-perm": "on|off" },
+  "iam member": { "--search": "词", "--count": "boolean", "--del": "tmbId", "--restore": "tmbId", "--rename": "tmbId:名" },
+  "iam invite": { "--create": "boolean", "--expires": "7d", "--limit": "number", "--forbid": "linkId" }
+}`,
+    res: `{
+  "ok": true, "resource": "kb", "id": "67...",
+  "collaborators": [{ "tmbId": "...", "name": "张三", "permission": 6, "role": "read+write" }]
+}`,
+    v2: '合并 ds perm / ds permission / perm dataset 三胞胎；--set 支持 Zod 数组多值传入，不再被后者静默覆盖。'
+  },
+  {
+    domain: 'dev',
+    name: 'dev calibrate / dev diffcheck [隐藏维护域]',
+    badge: 'dev',
+    replaces: 'wf ruleset / wf nodes / wf diffcheck / dsl pull / context --online',
+    summary: '平台升级后校准本地规则集、节点目录快照与前后端校验差分（不出现在默认 help 首屏）',
+    apis: ['/api/common/system/getInitData', '/api/core/app/listV2', '/api/core/app/detail'],
+    req: `{
+  "dev calibrate": { "pos": ["ruleset|nodes|dsl?"], "--write": "boolean", "--out": "path" },
+  "dev diffcheck": { "pos": ["appId"], "--file": "wf.json", "--only": "defect1,defect2" }
+}`,
+    res: `{
+  "ok": true, "instanceVersion": "v4.17.2",
+  "drift": { "missingNodes": [], "ruleMismatches": [] }
+}`,
+    v2: '维护者工具与业务命令彻底隔离，减少普通业务 Agent 的认知噪音与误调风险。'
+  }
+];
+
+const DOMAINS = [
+  { id: 'all', label: '全部域' },
+  { id: 'meta', label: 'meta 元自省' },
+  { id: 'env', label: 'env 环境/账号' },
+  { id: 'wf', label: 'wf 工作流管道' },
+  { id: 'kb', label: 'kb 知识库管道' },
+  { id: 'run', label: 'run 运行/轨迹' },
+  { id: 'iam', label: 'iam 权限' },
+  { id: 'dev', label: 'dev 维护校准' }
+];
+
+const BADGE_CLASS = { meta: 'c', env: 'i', pipeline: 'v', wf: 'i', kb: 'g', iam: 'a', dev: 'r' };
+
+let activeDomain = 'all';
+let allExpanded = false;
+
+const tabsEl = document.getElementById('domainTabs');
+const listEl = document.getElementById('cmdList');
+const searchEl = document.getElementById('cmdSearch');
+const toggleAllBtn = document.getElementById('toggleAllBtn');
+
+function esc(s) {
+  return s.replace(/[&<>]/g, c => ({ '&':'&amp;', '<':'&lt;', '>':'&gt;' }[c]));
+}
+
+function renderTabs() {
+  tabsEl.innerHTML = DOMAINS.map(d =>
+    `<button type="button" class="tab ${d.id === activeDomain ? 'active' : ''}" data-d="${d.id}">${d.label}</button>`
+  ).join('');
+  tabsEl.querySelectorAll('.tab').forEach(btn => {
+    btn.addEventListener('click', () => {
+      activeDomain = btn.dataset.d;
+      renderTabs();
+      renderList();
+    });
+  });
+}
+
+function renderList() {
+  const q = searchEl.value.trim().toLowerCase();
+  const filtered = COMMANDS.filter(c => {
+    if (activeDomain !== 'all' && c.domain !== activeDomain) return false;
+    if (!q) return true;
+    const hay = [c.name, c.summary, c.replaces, c.req, c.res, c.v2, ...(c.apis || [])].join(' ').toLowerCase();
+    return hay.includes(q);
+  });
+
+  if (!filtered.length) {
+    listEl.innerHTML = `<div class="card" style="color:var(--tx3);text-align:center">未匹配到相关命令或 Schema</div>`;
+    return;
+  }
+
+  listEl.innerHTML = filtered.map((c, idx) => `
+    <div class="cmd-item ${allExpanded ? 'open' : ''}" data-idx="${idx}">
+      <div class="cmd-head">
+        <span class="cmd-caret">▶</span>
+        <span class="cmd-name">${esc(c.name)}</span>
+        <span class="pill ${BADGE_CLASS[c.badge] || 'i'}">${esc(c.badge)}</span>
+        <span class="cmd-summary">${esc(c.summary)}</span>
+      </div>
+      <div class="cmd-body">
+        <div style="margin-bottom:8px;font-size:12px;color:var(--tx3)">
+          底层 API：${c.apis.map(a => `<code>${esc(a)}</code>`).join(' ')}
+        </div>
+        <div class="schema-grid">
+          <div class="schema-box">
+            <div class="lbl"><span>Request Schema（入参 / Flags）</span><span style="color:var(--cyan)">INPUT</span></div>
+            <pre>${esc(c.req)}</pre>
+          </div>
+          <div class="schema-box">
+            <div class="lbl"><span>Response Schema（标准 JSON 输出）</span><span style="color:var(--green)">OUTPUT</span></div>
+            <pre>${esc(c.res)}</pre>
+          </div>
+        </div>
+        <div class="v2-opt"><b>架构优势：</b>${esc(c.v2)}</div>
+        <div class="replaces">替代 v1 命令：<code>${esc(c.replaces)}</code></div>
+      </div>
+    </div>
+  `).join('');
+
+  listEl.querySelectorAll('.cmd-head').forEach(head => {
+    head.addEventListener('click', () => head.parentElement.classList.toggle('open'));
+  });
+}
+
+toggleAllBtn.addEventListener('click', () => {
+  allExpanded = !allExpanded;
+  toggleAllBtn.textContent = allExpanded ? '全部收起' : '全部展开';
+  renderList();
+});
+searchEl.addEventListener('input', renderList);
+
+renderTabs();
+renderList();
+</script>
+</body>
+</html>
