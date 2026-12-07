@@ -112,9 +112,14 @@ function baseNode(
   outputs: FlowNodeIO[],
   extra: Record<string, unknown> = {},
 ): FlowNode {
+  const defaultIntro =
+    [...NODE_REGISTRY.values()].find((s) => s.flowNodeType === flowNodeType)?.summary?.split('（')[0]?.trim() ||
+    defaultName;
   return {
     nodeId: id,
     name: (opts.name as string) || defaultName,
+    // 默认补齐简短中文 intro，避免 CLI 生成的节点在画布上显示「节点缺少介绍」
+    intro: typeof opts.intro === 'string' && opts.intro.trim() ? opts.intro : defaultIntro,
     flowNodeType,
     position: (opts.position as { x: number; y: number }) || { x: 0, y: 0 },
     ...(opts.parent ? { parentNodeId: String(opts.parent) } : {}),

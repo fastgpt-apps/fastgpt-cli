@@ -11,6 +11,7 @@ import { emitProgress } from '../core/output.ts';
 import { resolveAccount } from '../infra/account.ts';
 import { appendJsonl, loadBatchTasks, loadCompletedIds, runConcurrentBatch } from '../infra/batch.ts';
 import { FastGPTClient } from '../infra/client.ts';
+import { silentUiCheckOnFailure, type UiOffender } from '../infra/ui-check.ts';
 import { resolveApiKey } from './env.ts';
 
 const UNRESOLVED_VAR_RE = /\{\{\$?[^}]+\$?\}\}/g;
@@ -173,6 +174,12 @@ export function classifyLogOutcome(input: {
   return 'ok';
 }
 
+export interface SilentUiCheckDiagnostic {
+  verdict: 'has_offenders' | 'page_error';
+  offenders?: UiOffender[];
+  pageErrors?: string[];
+}
+
 export interface RunOnceResult {
   ok: boolean;
   appId: string;
@@ -186,10 +193,11 @@ export interface RunOnceResult {
   hint?: string;
   next_command?: string;
   diagnosticWarning?: string;
+  uiCheck?: SilentUiCheckDiagnostic;
   responseData?: Array<Record<string, unknown>>;
 }
 
-/** 调用 OpenAPI /api/v1/chat/completions 执行一次对话（支持 --file 与 --file-local） */
+/** 调用 OpenAPI /api/v1/chat/completions 执行一次对话（支持 --file / --file-local 与失败静默 ui-check） */
 export async function executeAppOnce(opts: {
   client: FastGPTClient;
   accountHome: string;
@@ -203,6 +211,10 @@ export async function executeAppOnce(opts: {
   localFiles?: string[];
   detail?: boolean;
   timeoutSec?: number;
+  /** 工作流无返回或报错时是否静默执行一次画布 ui-check（默认 true；run batch 关闭） */
+  autoUiCheck?: boolean;
+  /** 可选注入画布检查器（便于单元测试） */
+  uiChecker?: typeof silentUiCheckOnFailure;
 }): Promise<RunOnceResult> {
   const keyInfo = resolveApiKey(opts.accountHome, opts.accountName, opts.key);
   if (!keyInfo.key) {
@@ -287,11 +299,37 @@ export async function executeAppOnce(opts: {
     }
   }
 
+  const runSilentUiCheck = async (): Promise<SilentUiCheckDiagnostic | null> => {
+    if (opts.autoUiCheck === false) return null;
+    const checker = opts.uiChecker ?? silentUiCheckOnFailure;
+    return checker({ client: opts.client, accountHome: opts.accountHome, appId: opts.appId });
+  };
+
+  const formatUiCheckHint = (ui: SilentUiCheckDiagnostic): string => {
+    if (ui.offenders?.length) {
+      return `静默画布检查发现 ${ui.offenders.length} 个报错节点：${ui.offenders
+        .slice(0, 3)
+        .map((o) => `${o.title || o.nodeId}(${o.issues.join('；')})`)
+        .join(' | ')}`;
+    }
+    if (ui.pageErrors?.length) {
+      return `静默画布检查发现页面错误：${ui.pageErrors.join('；')}`;
+    }
+    return `静默画布检查发现异常（${ui.verdict}）`;
+  };
+
   const rawText = await res.text();
   if (!res.ok) {
+    const uiCheck = await runSilentUiCheck();
     throw cliError('api_error', {
       message: `对话接口返回 HTTP ${res.status}`,
-      details: { appId: opts.appId, status: res.status, preview: rawText.slice(0, 300) },
+      ...(uiCheck ? { hint: formatUiCheckHint(uiCheck), nextCommand: `fastgpt wf ui ${opts.appId} --no-cache` } : {}),
+      details: {
+        appId: opts.appId,
+        status: res.status,
+        preview: rawText.slice(0, 300),
+        ...(uiCheck ? { uiCheck } : {}),
+      },
     });
   }
 
@@ -302,25 +340,32 @@ export async function executeAppOnce(opts: {
   try {
     json = JSON.parse(rawText);
   } catch {
+    const uiCheck = await runSilentUiCheck();
     throw cliError('api_error', {
       message: '对话接口返回了非 JSON 响应',
-      details: { appId: opts.appId, preview: rawText.slice(0, 300) },
+      ...(uiCheck ? { hint: formatUiCheckHint(uiCheck), nextCommand: `fastgpt wf ui ${opts.appId} --no-cache` } : {}),
+      details: {
+        appId: opts.appId,
+        preview: rawText.slice(0, 300),
+        ...(uiCheck ? { uiCheck } : {}),
+      },
     });
   }
   const answer = extractAnswerText(json.choices?.[0]?.message?.content);
   const unresolvedVars = [...new Set(answer.match(UNRESOLVED_VAR_RE) ?? [])];
   const emptyAnswer = answer.trim().length === 0;
+  const respNodes = Array.isArray(json.responseData) ? json.responseData : [];
+  const failedRespNodes = respNodes.filter((n) => n.errorText || n.error);
 
   // 关键修复 A18：空回答时优先直查 app/detail.publishedVersionId（不靠 version/list 前 10 条瞎猜，也不静默吞错）
   let rootCause: string | undefined;
   let hint: string | undefined;
   let nextCommand: string | undefined;
   let diagnosticWarning: string | undefined;
+  let uiCheck: SilentUiCheckDiagnostic | undefined;
 
   if (emptyAnswer) {
     // 1. 若带 responseData，优先从本次轨迹直接定位节点错误或 0 节点空跑
-    const respNodes = Array.isArray(json.responseData) ? json.responseData : [];
-    const failedRespNodes = respNodes.filter((n) => n.errorText || n.error);
     if (failedRespNodes.length > 0) {
       const first = failedRespNodes[0]!;
       rootCause = 'node_runtime_error';
@@ -373,6 +418,22 @@ export async function executeAppOnce(opts: {
     }
   }
 
+  // 当工作流无返回、存在节点报错或未替换变量时，静默执行一次画布 ui-check；仅画布报错时附带返回
+  if (emptyAnswer || failedRespNodes.length > 0 || unresolvedVars.length > 0) {
+    const found = await runSilentUiCheck();
+    if (found) {
+      uiCheck = found;
+      const uiSummary = formatUiCheckHint(found);
+      if (emptyAnswer && (!rootCause || rootCause === 'empty_workflow_output')) {
+        rootCause = 'canvas_validation_error';
+        hint = uiSummary;
+        nextCommand = `fastgpt wf ui ${opts.appId} --no-cache`;
+      } else {
+        hint = hint ? `${hint}；${uiSummary}` : uiSummary;
+      }
+    }
+  }
+
   return {
     ok: unresolvedVars.length === 0 && !emptyAnswer,
     appId: opts.appId,
@@ -386,6 +447,7 @@ export async function executeAppOnce(opts: {
     ...(hint ? { hint } : {}),
     ...(nextCommand ? { next_command: nextCommand } : {}),
     ...(diagnosticWarning ? { diagnosticWarning } : {}),
+    ...(uiCheck ? { uiCheck } : {}),
     ...(opts.detail && json.responseData ? { responseData: json.responseData } : {}),
   };
 }
@@ -404,6 +466,7 @@ export function registerRunDomain(): void {
       key: z.string().optional().describe('显式指定 OpenAPI Key'),
       chatId: z.string().optional().describe('复用已有会话 ID'),
       trace: z.boolean().default(false).describe('是否返回节点级执行明细'),
+      'ui-check': z.boolean().default(true).describe('工作流无返回或报错时自动静默执行一次画布检查（可用 --no-ui-check 关闭）'),
       timeout: z.number().default(300).describe('请求超时秒数（默认 300s，适合复杂长工作流）'),
     }),
     shorts: { q: 'question' },
@@ -428,6 +491,7 @@ export function registerRunDomain(): void {
         localFiles: flags['file-local'],
         detail: flags.trace,
         timeoutSec: flags.timeout,
+        autoUiCheck: flags['ui-check'],
       });
     },
   });
@@ -516,6 +580,7 @@ export function registerRunDomain(): void {
             localFiles: task.localFiles,
             detail: false,
             timeoutSec: flags.timeout,
+            autoUiCheck: false,
           });
           return {
             ok: res.ok,

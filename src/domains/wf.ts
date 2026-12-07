@@ -8,8 +8,6 @@
  * - A17：wf test 支持 --timeout（默认 300s）
  */
 import fs from 'node:fs';
-import path from 'node:path';
-import crypto from 'node:crypto';
 import { z } from 'zod';
 import { defineCommand } from '../core/command.ts';
 import { definePipeline } from '../core/pipeline.ts';
@@ -17,11 +15,11 @@ import { cliError } from '../core/errors.ts';
 import { readJsonOrStdin } from '../core/output.ts';
 import { buildFromDsl, type FlowEdge, type FlowNode } from '../dsl/nodes.ts';
 import { diffWorkflow, stripUiNoise, summarizeWorkflowChange, validateCronConfig, validateWorkflow } from '../dsl/validate.ts';
-import { ensureAccountHome, resolveAccount } from '../infra/account.ts';
-import { launchHeadlessBrowser, sleep } from '../infra/browser.ts';
+import { resolveAccount } from '../infra/account.ts';
 import { FastGPTClient } from '../infra/client.ts';
 import { DslVersionStore } from '../infra/dsl-store.ts';
 import { MODEL_ID_RE, ModelCatalogStore } from '../infra/model-catalog.ts';
+import { runUiCanvasCheck } from '../infra/ui-check.ts';
 import { executeAppOnce, parseJsonVars } from './run.ts';
 
 interface LoadedWf {
@@ -102,42 +100,6 @@ export function applyScheduleFlags(
   }
   nextChatConfig.scheduledTriggerConfig = candidate;
   return { chatConfig: nextChatConfig, mutated: true, scheduledTriggerConfig: candidate };
-}
-
-/** 计算影响 ReactFlow 画布渲染的结构指纹（排除 prompt 文本，改文案 0 秒命中缓存） */
-function calcCanvasFingerprint(appId: string, nodes: FlowNode[], edges: FlowEdge[]): string {
-  const shape = {
-    nodes: nodes.map((n) => ({
-      t: n.flowNodeType,
-      id: n.nodeId,
-      k: (n.inputs ?? []).map((i) => `${i.key}:${i.valueType || ''}:${i.selectedType || ''}`),
-      m: (n.inputs ?? []).find((i) => i.key === 'modelId')?.value || '',
-      o: (n.outputs ?? []).map((o) => `${o.key}:${o.valueType || ''}`),
-    })),
-    edges: edges.map((e) => `${e.source}>${e.target}:${e.sourceHandle || ''}`),
-  };
-  return crypto.createHash('sha1').update(appId + JSON.stringify(shape)).digest('hex').slice(0, 16);
-}
-
-const UI_CACHE_TTL_MS = 5 * 60 * 1000;
-
-function readUiCache(home: string): Record<string, { ts: number; result: Record<string, unknown> }> {
-  try {
-    return JSON.parse(fs.readFileSync(path.join(home, 'ui-cache.json'), 'utf8'));
-  } catch {
-    return {};
-  }
-}
-
-function writeUiCache(home: string, fp: string, result: Record<string, unknown>): void {
-  try {
-    ensureAccountHome(home);
-    const cache = readUiCache(home);
-    cache[fp] = { ts: Date.now(), result };
-    fs.writeFileSync(path.join(home, 'ui-cache.json'), JSON.stringify(cache, null, 2), { mode: 0o600 });
-  } catch {
-    /* ignore */
-  }
 }
 
 export function registerWfDomain(): void {
@@ -499,10 +461,21 @@ export function registerWfDomain(): void {
         timeoutSec: flags.timeout,
       });
       if (!res.ok) {
+        const uiHint = res.uiCheck
+          ? `；画布检测到报错（${res.uiCheck.verdict}）：${(res.uiCheck.offenders ?? []).map((o) => `${o.nodeId}(${o.issues.join('；')})`).join(' | ') || (res.uiCheck.pageErrors ?? []).join('；')}`
+          : '';
         throw cliError('workflow_validate_failed', {
-          message: res.emptyAnswer ? '工作流返回空回答' : `发现未替换变量：${res.unresolvedVars.join(', ')}`,
-          details: { appId, chatId: res.chatId, unresolvedVars: res.unresolvedVars, answerPreview: res.answer.slice(0, 200) },
-          nextCommand: `fastgpt run trace ${appId} ${res.chatId}`,
+          message: (res.emptyAnswer ? '工作流返回空回答' : `发现未替换变量：${res.unresolvedVars.join(', ')}`) + uiHint,
+          hint: res.hint,
+          details: {
+            appId,
+            chatId: res.chatId,
+            ...(res.rootCause ? { rootCause: res.rootCause } : {}),
+            unresolvedVars: res.unresolvedVars,
+            answerPreview: res.answer.slice(0, 200),
+            ...(res.uiCheck ? { uiCheck: res.uiCheck } : {}),
+          },
+          nextCommand: res.next_command ?? `fastgpt run trace ${appId} ${res.chatId}`,
         });
       }
       return {
@@ -512,6 +485,7 @@ export function registerWfDomain(): void {
         elapsedMs: res.elapsedMs,
         unresolvedVars: 0,
         answerPreview: res.answer.slice(0, 200),
+        ...(res.uiCheck ? { uiCheck: res.uiCheck } : {}),
       };
     },
   });
@@ -519,133 +493,24 @@ export function registerWfDomain(): void {
   const wfUi = defineCommand({
     name: 'wf ui',
     domain: 'wf',
-    summary: 'Stage 6 [画布验证]：结构指纹缓存 + 300ms 轮询早退 + 三路抓错（红字/invalid/崩溃）',
+    summary: 'Stage 6 [画布验证]：结构指纹缓存 + 稳定等待 + 四路精准抓错（红字/红框/校验文案/invalid）',
     positionals: [{ name: 'appId', required: true, desc: '目标应用 appId' }],
     flags: z.object({
       'no-cache': z.boolean().default(false).describe('忽略结构指纹缓存，强制打开无头 Chrome 重验'),
+      wait: z.number().default(1500).describe('节点出现后的最小稳定等待毫秒数（默认 1500ms）'),
     }),
-    examples: ['fastgpt wf ui 67...', 'fastgpt wf ui 67... --no-cache'],
+    examples: ['fastgpt wf ui 67...', 'fastgpt wf ui 67... --no-cache --wait 2000'],
     async run({ args, flags, global, pipelineState }) {
       const acc = resolveAccount(global.account);
       const client = new FastGPTClient(acc.home);
       const appId = String(args.appId ?? pipelineState?.appId ?? '');
-
-      // 1. 拉取当前结构算指纹（改提示词/文案 0 秒命中缓存）
-      let fingerprint: string | null = null;
-      let expectedNodeCount: number | null = null;
-      try {
-        const detail = await client.get<AppDetailResp>(`/api/core/app/detail?appId=${encodeURIComponent(appId)}`, { timeoutMs: 8000 });
-        const ns = nodesOfDetail(detail);
-        expectedNodeCount = ns.length;
-        fingerprint = calcCanvasFingerprint(appId, ns, detail?.edges ?? []);
-      } catch {
-        /* 拉不到详情就跳指纹缓存直接验 */
-      }
-
-      if (fingerprint && !flags['no-cache']) {
-        const hit = readUiCache(acc.home)[fingerprint];
-        if (hit && Date.now() - hit.ts < UI_CACHE_TTL_MS && hit.result?.ok === true) {
-          return { ...hit.result, cached: true, cacheAgeMs: Date.now() - hit.ts };
-        }
-      }
-
-      const token = client.loadCookies().fastgpt_token ?? null;
-      const browser = await launchHeadlessBrowser({ base: client.requireBase(), token, tag: 'wf-ui' });
-      if (browser.skipped) {
-        return { ok: true, skipped: browser.skipped, appId, verdict: 'skipped' };
-      }
-
-      try {
-        await browser.navigate(`${client.requireBase()}/app/detail?appId=${encodeURIComponent(appId)}&currentTab=appEdit`);
-
-        // 2. 300ms 轮询早退（最长 12s）：画布节点出现或发生 tab 漂移立刻结束等待
-        let rendered = 0;
-        let currentHref = '';
-        for (let i = 0; i < 40; i++) {
-          const probeRaw = await browser.eval<string>(
-            `JSON.stringify({ h: location.href, n: document.querySelectorAll('.react-flow__node').length })`,
-          );
-          if (probeRaw) {
-            try {
-              const p = JSON.parse(probeRaw) as { h: string; n: number };
-              currentHref = p.h;
-              rendered = p.n;
-              if (p.n > 0) break;
-              if (p.h.includes('currentTab=logs') || p.h.includes('currentTab=publish') || p.h.includes('/login')) break;
-            } catch {
-              /* continue */
-            }
-          }
-          await sleep(300);
-        }
-
-        // 3. 三路抓错：双语红字 offenders + DOM invalid 态 + 页面全局错误文案
-        const scanRaw = await browser.eval<string>(`(() => {
-          const bodyText = document.body ? document.body.innerText : '';
-          const offenders = [];
-          document.querySelectorAll('.react-flow__node').forEach(el => {
-            const lines = (el.innerText || '').split('\\n').map(s => s.trim()).filter(Boolean);
-            const issues = [];
-            const at = lines.findIndex(l => l.includes('待完善') || l.includes('待处理') || /\\b(invalid|required|missing)\\b/i.test(l));
-            if (at >= 0) {
-              issues.push(...lines.slice(at, at + 4));
-            }
-            const invalids = el.querySelectorAll('[aria-invalid="true"], [data-invalid], .chakra-form__error-message');
-            if (invalids.length > 0 && issues.length === 0) {
-              issues.push('DOM 存在 ' + invalids.length + ' 处非法输入标记');
-            }
-            if (issues.length > 0) {
-              offenders.push({ nodeId: el.getAttribute('data-id') || '', title: lines[0] || '', issues });
-            }
-          });
-          const pageErrors = ['应用不存在', 'Application error', 'Something went wrong', 'ChunkLoadError'].filter(k => bodyText.includes(k));
-          return JSON.stringify({
-            href: location.href,
-            renderedNodes: document.querySelectorAll('.react-flow__node').length,
-            offenders,
-            pageErrors,
-          });
-        })()`);
-
-        const scanned = scanRaw
-          ? (JSON.parse(scanRaw) as {
-              href: string;
-              renderedNodes: number;
-              offenders: Array<{ nodeId: string; title: string; issues: string[] }>;
-              pageErrors: string[];
-            })
-          : { href: currentHref, renderedNodes: rendered, offenders: [], pageErrors: [] };
-
-        const tabDrifted = scanned.href.includes('currentTab=logs') || scanned.href.includes('currentTab=publish');
-        const verdict =
-          scanned.pageErrors.length > 0
-            ? 'page_error'
-            : scanned.offenders.length > 0
-              ? 'has_offenders'
-              : tabDrifted
-                ? 'tab_drifted'
-                : scanned.renderedNodes > 0
-                  ? 'ok'
-                  : 'empty_canvas';
-
-        const result: Record<string, unknown> = {
-          ok: verdict === 'ok' || verdict === 'tab_drifted',
-          appId,
-          verdict,
-          // 明确区分视口渲染节点数（ReactFlow 虚拟滚动）与总节点数，消除 A13 误导
-          renderedNodes: scanned.renderedNodes,
-          ...(expectedNodeCount !== null ? { totalNodes: expectedNodeCount } : {}),
-          ...(scanned.offenders.length > 0 ? { offenders: scanned.offenders } : {}),
-          ...(scanned.pageErrors.length > 0 ? { pageErrors: scanned.pageErrors } : {}),
-        };
-
-        if (fingerprint && result.ok === true) {
-          writeUiCache(acc.home, fingerprint, result);
-        }
-        return result;
-      } finally {
-        browser.close();
-      }
+      return runUiCanvasCheck({
+        client,
+        accountHome: acc.home,
+        appId,
+        noCache: flags['no-cache'],
+        settleMs: Math.max(0, flags.wait),
+      });
     },
   });
 

@@ -5,9 +5,11 @@ import { describe, expect, test } from 'bun:test';
 import { diffWorkflow, validateCronConfig, validateWorkflow } from '../src/dsl/validate.ts';
 import { buildFromDsl, type FlowNode } from '../src/dsl/nodes.ts';
 import { applyScheduleFlags } from '../src/domains/wf.ts';
-import { classifyLogOutcome, extractAnswerText, parseJsonVars } from '../src/domains/run.ts';
+import { classifyLogOutcome, executeAppOnce, extractAnswerText, parseJsonVars } from '../src/domains/run.ts';
 import { coerceTagValue, parseTagPairs, resolveTagPayload, type DatasetTagMeta } from '../src/domains/kb.ts';
 import { appendJsonl, loadBatchTasks, loadCompletedIds, runConcurrentBatch } from '../src/infra/batch.ts';
+import { FastGPTClient } from '../src/infra/client.ts';
+import { evaluateCanvasNodeSnapshot } from '../src/infra/ui-check.ts';
 import { CliError } from '../src/core/errors.ts';
 
 describe('实测报告全量回归测试 (A1–A20)', () => {
@@ -499,5 +501,185 @@ describe('本轮 Bug 修复与 R2 新功能回归测试 (A21–A28 / R2)', () =>
     expect(lr.inputs.some((i) => i.key === 'loopCustomOutputs')).toBe(true);
     expect(lr.inputs.some((i) => i.key === 'lastResult' && i.canEdit === true)).toBe(true);
     expect(lr.outputs.some((o) => o.key === 'lastResult' && o.type === 'dynamic' && o.id === 'lastResult')).toBe(true);
+  });
+
+  test('A34: wf ui 节点标题含「待处理」不误报、灰字「节点缺少介绍」归入 notices、真红字/红框/校验文案精准拦截 + baseNode 默认补 intro', () => {
+    // 1. 节点名带「待处理」+ 正常正文 → 不误报
+    const r1 = evaluateCanvasNodeSnapshot({
+      nodeId: 'n_if_has',
+      lines: ['⓪c 有待处理？', '根据一定的条件，执行不同的分支。', 'IF'],
+    });
+    expect(r1.offender).toBeNull();
+    expect(r1.missingIntro).toBe(false);
+
+    // 2. 灰色占位「节点缺少介绍」+ 节点名含「待处理」→ missingIntro=true 但不是 offender
+    const r2 = evaluateCanvasNodeSnapshot({
+      nodeId: 'n_ans_none',
+      lines: ['⓪z 无待处理', '节点缺少介绍', '*', '回复的内容', '无待处理文档'],
+      redTexts: ['*'],
+    });
+    expect(r2.offender).toBeNull();
+    expect(r2.missingIntro).toBe(true);
+
+    // 3. 真实红字/校验文案/红框/invalid → 精准命中 offender
+    const r3 = evaluateCanvasNodeSnapshot({
+      nodeId: 'n_bad',
+      lines: ['AI 对话', '待完善：需填写必填项 modelId'],
+    });
+    expect(r3.offender?.nodeId).toBe('n_bad');
+    expect(r3.offender?.issues[0]).toContain('待完善');
+
+    const r4 = evaluateCanvasNodeSnapshot({
+      nodeId: 'n_red',
+      lines: ['插件节点', '参数配置'],
+      redTexts: ['*', '该工具已下线'],
+      redBorders: 1,
+    });
+    expect(r4.offender?.issues).toContain('该工具已下线');
+
+    // 4. baseNode() 默认填充非空 intro，避免画布显示「节点缺少介绍」
+    const built = buildFromDsl({
+      nodes: [
+        { id: 'n_start', type: 'start' },
+        { id: 'n_ans', type: 'answer', text: 'ok' },
+        { id: 'n_custom', type: 'answer', text: 'ok', intro: '自定义说明' },
+      ],
+      edges: [],
+    });
+    expect(typeof (built.nodes[0] as any).intro).toBe('string');
+    expect((built.nodes[0] as any).intro.length).toBeGreaterThan(0);
+    expect((built.nodes[1] as any).intro.length).toBeGreaterThan(0);
+    expect((built.nodes[2] as any).intro).toBe('自定义说明');
+  });
+
+  test('静默 ui-check：工作流无返回或报错自动静默触发，仅画布报错时返回 uiCheck，正常或无错保持静默', async () => {
+    let mode: 'ok' | 'empty' | 'http500' = 'ok';
+    const server = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === '/api/v1/chat/completions') {
+          if (mode === 'http500') {
+            return new Response('internal workflow error', { status: 500 });
+          }
+          return Response.json({
+            choices: [{ message: { content: mode === 'ok' ? '正常回答' : '' } }],
+          });
+        }
+        if (url.pathname === '/api/core/app/detail') {
+          return Response.json({ code: 200, data: { publishedVersionId: 'v1' } });
+        }
+        return Response.json({ code: 200, data: {} });
+      },
+    });
+
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'fgpt-uichk-'));
+    try {
+      const client = new FastGPTClient(tmpHome);
+      client.saveConfig({ base: `http://127.0.0.1:${server.port}` });
+      fs.writeFileSync(path.join(tmpHome, 'cookies.json'), JSON.stringify({ fastgpt_token: 'mock-tok' }));
+
+      // 场景 1：正常返回 → 不触发 uiChecker
+      let calls = 0;
+      mode = 'ok';
+      const rOk = await executeAppOnce({
+        client,
+        accountHome: tmpHome,
+        accountName: 'test',
+        appId: 'app1',
+        question: 'hi',
+        key: 'fastgpt-test-key',
+        uiChecker: async () => {
+          calls++;
+          return { verdict: 'has_offenders', offenders: [{ nodeId: 'n1', title: 'X', issues: ['err'] }] };
+        },
+      });
+      expect(rOk.ok).toBe(true);
+      expect(calls).toBe(0);
+      expect(rOk.uiCheck).toBeUndefined();
+
+      // 场景 2：空回答 + 画布有报错 → 自动附带 uiCheck 并升级 rootCause
+      mode = 'empty';
+      const rEmptyErr = await executeAppOnce({
+        client,
+        accountHome: tmpHome,
+        accountName: 'test',
+        appId: 'app1',
+        question: 'hi',
+        key: 'fastgpt-test-key',
+        uiChecker: async () => {
+          calls++;
+          return {
+            verdict: 'has_offenders',
+            offenders: [{ nodeId: 'n_chat', title: 'AI 对话', issues: ['需填写必填项 modelId'] }],
+          };
+        },
+      });
+      expect(calls).toBe(1);
+      expect(rEmptyErr.ok).toBe(false);
+      expect(rEmptyErr.rootCause).toBe('canvas_validation_error');
+      expect(rEmptyErr.uiCheck?.verdict).toBe('has_offenders');
+      expect(rEmptyErr.uiCheck?.offenders?.[0]?.nodeId).toBe('n_chat');
+
+      // 场景 3：空回答 + 画布无报错（返回 null）→ 静默不附带 uiCheck
+      const rEmptyClean = await executeAppOnce({
+        client,
+        accountHome: tmpHome,
+        accountName: 'test',
+        appId: 'app1',
+        question: 'hi',
+        key: 'fastgpt-test-key',
+        uiChecker: async () => {
+          calls++;
+          return null;
+        },
+      });
+      expect(calls).toBe(2);
+      expect(rEmptyClean.ok).toBe(false);
+      expect(rEmptyClean.uiCheck).toBeUndefined();
+
+      // 场景 4：HTTP 500 报错 + 画布有报错 → 抛出的 CliError.details 带 uiCheck
+      mode = 'http500';
+      let caught: CliError | null = null;
+      try {
+        await executeAppOnce({
+          client,
+          accountHome: tmpHome,
+          accountName: 'test',
+          appId: 'app1',
+          question: 'hi',
+          key: 'fastgpt-test-key',
+          uiChecker: async () => {
+            calls++;
+            return { verdict: 'has_offenders', offenders: [{ nodeId: 'n_http', title: 'HTTP', issues: ['配置无效'] }] };
+          },
+        });
+      } catch (e) {
+        caught = e as CliError;
+      }
+      expect(calls).toBe(3);
+      expect(caught).toBeInstanceOf(CliError);
+      expect((caught?.details as any)?.uiCheck?.offenders?.[0]?.nodeId).toBe('n_http');
+
+      // 场景 5：autoUiCheck=false（批量模式）→ 空回答也不触发 uiChecker
+      mode = 'empty';
+      await executeAppOnce({
+        client,
+        accountHome: tmpHome,
+        accountName: 'test',
+        appId: 'app1',
+        question: 'hi',
+        key: 'fastgpt-test-key',
+        autoUiCheck: false,
+        uiChecker: async () => {
+          calls++;
+          return { verdict: 'has_offenders', offenders: [] };
+        },
+      });
+      expect(calls).toBe(3);
+    } finally {
+      server.stop(true);
+      fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
   });
 });
