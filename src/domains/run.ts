@@ -243,6 +243,8 @@ export async function executeAppOnce(opts: {
   timeoutSec?: number;
   /** 工作流无返回或报错时是否静默执行一次画布 ui-check（默认 true；run batch 关闭） */
   autoUiCheck?: boolean;
+  /** 空回答且未传 --trace 时是否自动补查一次轨迹提取真实节点报错（默认 true；run batch 关闭） */
+  autoTraceDiagnose?: boolean;
   /** 可选注入画布检查器（便于单元测试） */
   uiChecker?: typeof silentUiCheckOnFailure;
 }): Promise<RunOnceResult> {
@@ -433,7 +435,7 @@ export async function executeAppOnce(opts: {
         } else {
           // 已发布却空回答且未传 --trace：自动补查一次本次会话最新节点轨迹，直接暴露如 "Input array length cannot be greater than 100" 等真因
           let traceDataId: string | undefined;
-          if (opts.autoUiCheck !== false) {
+          if (opts.autoTraceDiagnose !== false) {
             const rec = await opts.client
               .post<{ list?: Array<{ obj?: string; dataId?: string }> }>(
                 '/api/core/chat/record/getRecords_v2',
@@ -644,6 +646,7 @@ export function registerRunDomain(): void {
             detail: false,
             timeoutSec: flags.timeout,
             autoUiCheck: false,
+            autoTraceDiagnose: false,
           });
           return {
             ok: res.ok,
