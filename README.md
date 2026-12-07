@@ -14,14 +14,14 @@
 ### 方式 1：Node.js 全局安装（推荐，Node 18+ 开箱即用）
 
 ```bash
-npm install -g github:SNKK2/fastgpt-cli
+npm install -g github:fastgpt-apps/fastgpt-cli
 fastgpt -v
 ```
 
 ### 方式 2：Bun 编译为本地独立二进制（启动最快、零运行时依赖）
 
 ```bash
-git clone https://github.com/SNKK2/fastgpt-cli.git
+git clone https://github.com/fastgpt-apps/fastgpt-cli.git
 cd fastgpt-cli
 bun install
 bun run install:local   # 编译并安装到 ~/.local/bin/fastgpt

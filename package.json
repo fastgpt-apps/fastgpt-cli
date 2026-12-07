@@ -29,11 +29,11 @@
   "license": "MIT",
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/SNKK2/fastgpt-cli.git"
+    "url": "git+https://github.com/fastgpt-apps/fastgpt-cli.git"
   },
-  "homepage": "https://github.com/SNKK2/fastgpt-cli#readme",
+  "homepage": "https://github.com/fastgpt-apps/fastgpt-cli#readme",
   "bugs": {
-    "url": "https://github.com/SNKK2/fastgpt-cli/issues"
+    "url": "https://github.com/fastgpt-apps/fastgpt-cli/issues"
   },
   "scripts": {
     "dev": "bun run src/index.ts",

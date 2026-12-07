@@ -500,43 +500,87 @@ defineNode({
 });
 
 // ---------- 5. 代码与 HTTP ----------
+const CODE_CUSTOM_INPUT_TYPES = [
+  'string', 'number', 'boolean', 'object', 'arrayString', 'arrayNumber',
+  'arrayBoolean', 'arrayObject', 'arrayAny', 'any', 'chatHistory', 'datasetQuote',
+  'dynamic', 'selectDataset', 'selectApp',
+];
+
 defineNode({
   type: 'code',
   flowNodeType: 'code',
   category: 'code',
   summary: '代码运行节点（JS/Python 沙箱，支持动态入参和自定义输出）',
   requiredFields: ['code'],
-  optionalFields: { lang: '"js"|"py"', inputs: 'Record<string, ref|any>', outputs: 'Array<{key,valueType?}>' },
+  optionalFields: { lang: '"js"|"py"', inputs: 'Record<string, ref|any> | Array<{key,value,valueType?}>', outputs: 'Array<{key,valueType?}>' },
   refFields: [],
   outputs: ['system_rawResponse', 'error', '<customOutput.key>'],
   example: { id: 'n_code', type: 'code', lang: 'js', code: 'function main({q}){ return { out: q }; }', outputs: [{ key: 'out', valueType: 'string' }] },
   build: (id, o) => {
-    const dynIn: FlowNodeIO[] = Object.entries((o.inputs as Record<string, unknown>) ?? {}).map(([k, v]) => ({
-      ...refInput(k, k, 'any', v, false),
-      canEdit: true,
-    }));
+    const dynIn: FlowNodeIO[] = Array.isArray(o.inputs)
+      ? (o.inputs as Array<Record<string, unknown>>).map((d) => {
+          const norm = normalizeRef(d.value);
+          const isRef = Array.isArray(norm) && norm.length === 2;
+          return {
+            key: String(d.key),
+            label: String(d.label || d.key),
+            valueType: String(d.valueType || 'any'),
+            required: d.required !== false,
+            canEdit: true,
+            renderTypeList: isRef ? ['reference'] : ['input', 'reference'],
+            selectedType: isRef ? 'reference' : 'input',
+            value: norm ?? '',
+          };
+        })
+      : Object.entries((o.inputs as Record<string, unknown>) ?? {}).map(([k, v]) => {
+          const norm = normalizeRef(v);
+          const isRef = Array.isArray(norm) && norm.length === 2;
+          return {
+            key: k,
+            label: k,
+            valueType: 'any',
+            required: true,
+            canEdit: true,
+            renderTypeList: isRef ? ['reference'] : ['input', 'reference'],
+            selectedType: isRef ? 'reference' : 'input',
+            value: norm ?? '',
+          };
+        });
     const customOut: FlowNodeIO[] = (Array.isArray(o.outputs) ? (o.outputs as Array<Record<string, unknown>>) : []).map((out) => ({
-      id: String(out.key),
+      id: String(out.id ?? out.key),
       key: String(out.key),
       label: String(out.label || out.key),
       valueType: String(out.valueType || 'string'),
       type: 'dynamic',
+      description: String(out.description ?? ''),
     }));
+    const customKeys = new Set(customOut.map((c) => c.key));
+    const sysOut: FlowNodeIO[] = [
+      { id: 'system_rawResponse', key: 'system_rawResponse', label: '完整响应', valueType: 'object', type: 'static', description: '' },
+      { id: 'error', key: 'error', label: '错误信息', valueType: 'string', type: 'error', description: '' },
+    ].filter((s) => !customKeys.has(s.key));
     return baseNode(
       id,
       'code',
       '代码运行',
       o,
       [
-        { key: 'codeType', label: '语言', valueType: 'string', renderTypeList: ['hidden'], value: o.lang ?? 'js' },
-        { key: 'code', label: '代码', valueType: 'string', renderTypeList: ['hidden'], value: o.code ?? 'function main() { return {}; }' },
+        {
+          key: 'system_addInputParam',
+          label: '',
+          valueType: 'dynamic',
+          required: false,
+          customInputConfig: { selectValueTypeList: CODE_CUSTOM_INPUT_TYPES, showDefaultValue: true, showDescription: false },
+          renderTypeList: ['addInputParam'],
+          selectedType: 'addInputParam',
+          value: [],
+        },
+        { key: 'codeType', label: '语言', valueType: 'string', renderTypeList: ['hidden'], selectedType: 'hidden', value: o.lang ?? o.language ?? 'js' },
+        { key: 'code', label: '代码', valueType: 'string', renderTypeList: ['custom'], selectedType: 'custom', value: o.code ?? 'function main() { return {}; }' },
         ...dynIn,
       ],
-      [
-        { key: 'system_rawResponse', label: '完整响应', valueType: 'object', type: 'static' },
-        { key: 'error', label: '错误信息', valueType: 'object', type: 'error' },
-        ...customOut,
-      ],
+      [...sysOut, ...customOut],
+      { catchError: false, showSourceHandle: true, showTargetHandle: true, showStatus: true },
     );
   },
 });
@@ -852,8 +896,14 @@ defineNode({
   refFields: ['loopInputArray'],
   outputs: ['parallelSuccessResults', 'parallelFullResults', 'parallelStatus'],
   example: { id: 'n_par', type: 'parallelRun', loopInputArray: 'n_code:items', maxConcurrency: 5 },
-  build: (id, o) =>
-    baseNode(
+  build: (id, o) => {
+    const rawRef = o.loopInputArray ? normalizeRef(o.loopInputArray) : undefined;
+    // parallelRun 服务端 loopInputArray 使用引用数组格式 [[nodeId, outKey]]
+    const parallelVal =
+      Array.isArray(rawRef) && rawRef.length === 2 && typeof rawRef[0] === 'string'
+        ? [rawRef]
+        : rawRef ?? [];
+    return baseNode(
       id,
       'parallelRun',
       '并行执行',
@@ -866,7 +916,7 @@ defineNode({
           required: true,
           selectedType: 'reference',
           renderTypeList: ['reference'],
-          value: o.loopInputArray ? normalizeRef(o.loopInputArray) : '',
+          value: parallelVal,
         },
         {
           key: 'parallelRunMaxConcurrency',
@@ -901,7 +951,8 @@ defineNode({
         { id: 'parallelStatus', key: 'parallelStatus', label: '执行状态', valueType: 'string', type: 'static' },
       ],
       { showStatus: true, catchError: false },
-    ),
+    );
+  },
 });
 
 defineNode({
