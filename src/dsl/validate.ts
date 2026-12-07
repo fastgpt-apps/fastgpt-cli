@@ -576,6 +576,18 @@ export function validateWorkflow(
               fix: '确认节点 ID 或全局变量使用 VARIABLE_NODE_ID',
             });
           } else {
+            // 跨作用域数据引用拦截：外层节点不得直接引用容器内部子节点（容器自身自定义输出引用其直接子节点除外）
+            const curParent = String((n as Record<string, unknown>).parentNodeId ?? '');
+            const targetParent = String((targetNode as Record<string, unknown>).parentNodeId ?? '');
+            if (targetParent !== '' && curParent !== targetParent && targetParent !== n.nodeId) {
+              issues.push({
+                code: 'cross_scope_reference',
+                severity: 'error',
+                where: `${n.nodeId}.${inp.key}`,
+                message: `禁止跨作用域引用容器 "${targetParent}" 内部节点 "${refNodeId}.${refOutKey}"（FastGPT 外层节点无法直接读取循环体内部输出）`,
+                fix: `请在容器 "${targetParent}" 上通过 outputs 暴露自定义输出，然后改为引用 ["${targetParent}", "<outputKey>"]；如需汇聚全量数组请使用 parallelRun`,
+              });
+            }
             const targetOutType = outputTypeMap.get(refNodeId)?.get(refOutKey);
             if (!targetOutType) {
               // 含动态输出槽位的节点降级为 warning，避免原生导出误报
@@ -651,6 +663,35 @@ export function validateWorkflow(
           where: `${e.source}->${e.target}`,
           message: detailMsg,
           fix: `删除跨作用域边 ${e.source}->${e.target}；正确结构：外层连 上游→容器→下游，内层只连 循环起点→循环体[→loopEnd]`,
+        });
+      }
+    }
+  }
+
+  // 8.5 孤立可执行节点提醒（有连线的工作流中，非入口且无任何入边的节点运行时不会被触发）
+  if (edges.length > 0) {
+    const incomingTargets = new Set(edges.map((e) => e.target));
+    const NON_EXEC_OR_MOUNT_TYPES = new Set([
+      ...ENTRY_TYPES,
+      'comment',
+      'userGuide',
+      'tool',
+      'toolSet',
+      'appModule',
+      'pluginModule',
+      'toolParams',
+      'httpToolSet',
+      'mcpToolSet',
+    ]);
+    for (const n of nodes) {
+      if (NON_EXEC_OR_MOUNT_TYPES.has(n.flowNodeType)) continue;
+      if (!incomingTargets.has(n.nodeId)) {
+        issues.push({
+          code: 'unreachable_node',
+          severity: 'warning',
+          where: n.nodeId,
+          message: `节点 "${n.nodeId}"（${n.name || n.flowNodeType}）没有任何入边，运行时永远不会被执行`,
+          fix: `请确认是否漏连上游到 "${n.nodeId}" 的执行边`,
         });
       }
     }

@@ -5,10 +5,10 @@ import { describe, expect, test } from 'bun:test';
 import { diffWorkflow, validateCronConfig, validateWorkflow } from '../src/dsl/validate.ts';
 import { buildFromDsl, type FlowNode } from '../src/dsl/nodes.ts';
 import { applyScheduleFlags } from '../src/domains/wf.ts';
-import { classifyLogOutcome, executeAppOnce, extractAnswerText, parseJsonVars } from '../src/domains/run.ts';
+import { classifyLogOutcome, collectFailedTraceNodes, executeAppOnce, extractAnswerText, parseJsonVars } from '../src/domains/run.ts';
 import { coerceTagValue, parseTagPairs, resolveTagPayload, type DatasetTagMeta } from '../src/domains/kb.ts';
 import { appendJsonl, loadBatchTasks, loadCompletedIds, runConcurrentBatch } from '../src/infra/batch.ts';
-import { FastGPTClient } from '../src/infra/client.ts';
+import { FastGPTClient, isTransientNetworkError } from '../src/infra/client.ts';
 import { evaluateCanvasNodeSnapshot } from '../src/infra/ui-check.ts';
 import { CliError } from '../src/core/errors.ts';
 
@@ -677,6 +677,104 @@ describe('本轮 Bug 修复与 R2 新功能回归测试 (A21–A28 / R2)', () =>
         },
       });
       expect(calls).toBe(3);
+    } finally {
+      server.stop(true);
+      fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
+
+  test('A28/A32/A35: http 默认 catchError=false、跨作用域引用拦截、孤立节点告警、ECONNRESET 识别与空回答自动拉轨迹报错', async () => {
+    // 1. http 节点默认 catchError: false，显式传 true 才开启
+    const httpBuilt = buildFromDsl({
+      nodes: [
+        { id: 'n_h1', type: 'http', url: 'https://example.com' },
+        { id: 'n_h2', type: 'http', url: 'https://example.com', catchError: true },
+      ],
+      edges: [],
+    });
+    expect((httpBuilt.nodes[0] as any).catchError).toBe(false);
+    expect((httpBuilt.nodes[1] as any).catchError).toBe(true);
+
+    // 2. 复现 loop复测 误配置：外层 n_answer 跨作用域引用容器内部 n_echo.out 且漏连入边
+    const badScope = buildFromDsl({
+      nodes: [
+        { id: 'n_start', type: 'start' },
+        { id: 'n_mk', type: 'code', code: 'function main(){ return { items: ["a"] }; }', outputs: [{ key: 'items', valueType: 'arrayAny' }] },
+        { id: 'n_loop', type: 'loopRun', loopInputArray: 'n_mk:items' },
+        { id: 'n_ls', type: 'loopRunStart', parent: 'n_loop' },
+        { id: 'n_echo', type: 'code', parent: 'n_loop', inputs: { item: 'n_ls:currentItem' }, code: 'function main({item}){ return { out: item }; }', outputs: [{ key: 'out', valueType: 'string' }] },
+        { id: 'n_answer', type: 'answer', text: 'n_echo:out' },
+      ],
+      edges: [
+        ['n_start', 'n_mk'],
+        ['n_mk', 'n_loop'],
+        ['n_ls', 'n_echo'],
+      ],
+    });
+    const badRes = validateWorkflow(badScope.nodes, badScope.edges);
+    expect(badRes.ok).toBe(false);
+    expect(badRes.issues.some((i) => i.code === 'cross_scope_reference' && i.where === 'n_answer.text')).toBe(true);
+    expect(badRes.issues.some((i) => i.code === 'unreachable_node' && i.where === 'n_answer')).toBe(true);
+
+    // 3. A28: isTransientNetworkError 同时识别 err.code 与 err.cause.code
+    expect(isTransientNetworkError(Object.assign(new Error('socket failed'), { code: 'ECONNRESET' }))).toBe(true);
+    expect(isTransientNetworkError({ message: 'unknown', cause: { code: 'ECONNRESET' } })).toBe(true);
+    expect(isTransientNetworkError(new Error('validation failed'))).toBe(false);
+
+    // 4. collectFailedTraceNodes 递归提取嵌套 childrenResponses 中的错误
+    const nestedErrs = collectFailedTraceNodes([
+      {
+        nodeId: 'n_scan',
+        moduleName: '并行执行',
+        errorText: 'Input array length cannot be greater than 100',
+        childrenResponses: [{ nodeId: 'n_inner', moduleName: '子代码', error: 'inner boom' }],
+      },
+    ]);
+    expect(nestedErrs.length).toBe(2);
+    expect(nestedErrs[0]!.error).toContain('greater than 100');
+
+    // 5. 空回答且未传 --trace 时，自动拉 getRecords_v2 + getResData 直接吐出 failedNodes 真因
+    const server = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === '/api/v1/chat/completions') {
+          return Response.json({ choices: [{ message: { content: '' } }] });
+        }
+        if (url.pathname === '/api/core/app/detail') {
+          return Response.json({ code: 200, data: { publishedVersionId: 'v1' } });
+        }
+        if (url.pathname === '/api/core/chat/record/getRecords_v2') {
+          return Response.json({ code: 200, data: { list: [{ obj: 'AI', dataId: 'd_err_1' }] } });
+        }
+        if (url.pathname === '/api/core/chat/record/getResData') {
+          return Response.json({
+            code: 200,
+            data: [{ nodeId: 'n_scan', moduleName: '并行执行', errorText: 'Input array length cannot be greater than 100' }],
+          });
+        }
+        return Response.json({ code: 200, data: {} });
+      },
+    });
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'fgpt-a35-'));
+    try {
+      const client = new FastGPTClient(tmpHome);
+      client.saveConfig({ base: `http://127.0.0.1:${server.port}` });
+      fs.writeFileSync(path.join(tmpHome, 'cookies.json'), JSON.stringify({ fastgpt_token: 'mock-tok' }));
+      const r = await executeAppOnce({
+        client,
+        accountHome: tmpHome,
+        accountName: 'test',
+        appId: 'app1',
+        question: 'go',
+        key: 'fastgpt-test-key',
+        uiChecker: async () => null,
+      });
+      expect(r.ok).toBe(false);
+      expect(r.rootCause).toBe('node_runtime_error');
+      expect(r.failedNodes?.[0]?.nodeId).toBe('n_scan');
+      expect(r.hint).toContain('Input array length cannot be greater than 100');
+      expect(r.next_command).toContain('d_err_1');
     } finally {
       server.stop(true);
       fs.rmSync(tmpHome, { recursive: true, force: true });

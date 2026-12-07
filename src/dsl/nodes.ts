@@ -622,6 +622,8 @@ defineNode({
         { id: 'httpRawResponse', key: 'httpRawResponse', label: 'HTTP 返回', valueType: 'object', type: 'static' },
         { id: 'system_error_text', key: 'system_error_text', label: '错误', valueType: 'string', type: 'error' },
       ],
+      // 默认关闭 catchError，避免服务端落库时自动追加重复的 source_catch-right 边（A35）
+      { catchError: Boolean(o.catchError ?? false) },
     ),
 });
 

@@ -14,11 +14,18 @@ import { cliError, CliError, BASE_PRESETS, type ErrorSubtype } from '../core/err
 import { emitProgress } from '../core/output.ts';
 
 const TRANSIENT_STATUS = new Set([502, 503, 504]);
-const TRANSIENT_ERR_RE = /ECONNRESET|ECONNREFUSED|ETIMEDOUT|EPIPE|UND_ERR_SOCKET|socket|fetch failed|connection was closed/i;
+const TRANSIENT_ERR_RE = /ECONNRESET|ECONNREFUSED|ETIMEDOUT|EPIPE|UND_ERR_SOCKET|socket|fetch failed|connection was closed|connection reset/i;
 
-function isTransientNetworkError(err: unknown): boolean {
-  const msg = err instanceof Error ? err.message : String(err ?? '');
-  return TRANSIENT_ERR_RE.test(msg);
+export function isTransientNetworkError(err: unknown): boolean {
+  if (!err) return false;
+  const rec = err as { message?: unknown; code?: unknown; cause?: { message?: unknown; code?: unknown } };
+  const parts = [
+    err instanceof Error ? err.message : String(err),
+    rec.code ? String(rec.code) : '',
+    rec.cause?.code ? String(rec.cause.code) : '',
+    rec.cause?.message ? String(rec.cause.message) : '',
+  ];
+  return parts.some((p) => p && TRANSIENT_ERR_RE.test(p));
 }
 
 const waitMs = (ms: number) => new Promise((r) => setTimeout(r, ms));
@@ -143,8 +150,7 @@ export class FastGPTClient {
     }
   }
 
-  private async parseResponse<T>(res: Response, urlPath: string): Promise<T> {
-    const text = await res.text();
+  private parseResponseText<T>(res: Response, text: string, urlPath: string): T {
     let json: Record<string, unknown>;
     try {
       json = JSON.parse(text) as Record<string, unknown>;
@@ -188,6 +194,11 @@ export class FastGPTClient {
     return json.data as T;
   }
 
+  private async parseResponse<T>(res: Response, urlPath: string): Promise<T> {
+    const text = await res.text();
+    return this.parseResponseText<T>(res, text, urlPath);
+  }
+
   async req<T = unknown>(
     method: string,
     urlPath: string,
@@ -212,6 +223,7 @@ export class FastGPTClient {
 
     for (let attempt = 0; ; attempt++) {
       let res: Response;
+      let text: string;
       try {
         res = await fetch(fullUrl, {
           method,
@@ -219,6 +231,14 @@ export class FastGPTClient {
           body: serializedBody,
           signal: AbortSignal.timeout(timeoutMs),
         });
+        if (TRANSIENT_STATUS.has(res.status) && attempt < maxRetries) {
+          const delay = 500 * (attempt + 1) * (attempt + 1);
+          emitProgress(`网关返回 HTTP ${res.status}，${delay}ms 后重试 ${attempt + 1}/${maxRetries}：${method} ${urlPath}`);
+          await waitMs(delay);
+          continue;
+        }
+        // 将读取响应体也纳入瞬态断连重试保护，防止响应流中途 ECONNRESET 漏重试（A28）
+        text = await res.text();
       } catch (e) {
         if (attempt < maxRetries && isTransientNetworkError(e)) {
           const delay = 500 * (attempt + 1) * (attempt + 1);
@@ -231,14 +251,7 @@ export class FastGPTClient {
         });
       }
 
-      if (TRANSIENT_STATUS.has(res.status) && attempt < maxRetries) {
-        const delay = 500 * (attempt + 1) * (attempt + 1);
-        emitProgress(`网关返回 HTTP ${res.status}，${delay}ms 后重试 ${attempt + 1}/${maxRetries}：${method} ${urlPath}`);
-        await waitMs(delay);
-        continue;
-      }
-
-      return this.parseResponse<T>(res, urlPath);
+      return this.parseResponseText<T>(res, text, urlPath);
     }
   }
 

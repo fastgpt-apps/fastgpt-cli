@@ -180,6 +180,35 @@ export interface SilentUiCheckDiagnostic {
   pageErrors?: string[];
 }
 
+export interface FailedTraceNode {
+  nodeId: string;
+  name: string;
+  error: string;
+}
+
+/** 递归提取执行轨迹（含 childrenResponses）中的所有报错节点 */
+export function collectFailedTraceNodes(nodes: Array<Record<string, unknown>> | null | undefined): FailedTraceNode[] {
+  const out: FailedTraceNode[] = [];
+  const walk = (list: Array<Record<string, unknown>> | null | undefined) => {
+    if (!Array.isArray(list)) return;
+    for (const n of list) {
+      const err = n.errorText ?? n.error;
+      if (err) {
+        out.push({
+          nodeId: String(n.nodeId ?? ''),
+          name: String(n.moduleName ?? n.nodeId ?? ''),
+          error: String(err).slice(0, 240),
+        });
+      }
+      if (Array.isArray(n.childrenResponses)) {
+        walk(n.childrenResponses as Array<Record<string, unknown>>);
+      }
+    }
+  };
+  walk(nodes);
+  return out;
+}
+
 export interface RunOnceResult {
   ok: boolean;
   appId: string;
@@ -193,6 +222,7 @@ export interface RunOnceResult {
   hint?: string;
   next_command?: string;
   diagnosticWarning?: string;
+  failedNodes?: FailedTraceNode[];
   uiCheck?: SilentUiCheckDiagnostic;
   responseData?: Array<Record<string, unknown>>;
 }
@@ -355,9 +385,9 @@ export async function executeAppOnce(opts: {
   const unresolvedVars = [...new Set(answer.match(UNRESOLVED_VAR_RE) ?? [])];
   const emptyAnswer = answer.trim().length === 0;
   const respNodes = Array.isArray(json.responseData) ? json.responseData : [];
-  const failedRespNodes = respNodes.filter((n) => n.errorText || n.error);
+  let failedNodes: FailedTraceNode[] = collectFailedTraceNodes(respNodes);
 
-  // 关键修复 A18：空回答时优先直查 app/detail.publishedVersionId（不靠 version/list 前 10 条瞎猜，也不静默吞错）
+  // 关键修复 A18 + A35：空回答时优先提取节点真实报错（未传 --trace 时自动补查一次轨迹），再查 publishedVersionId
   let rootCause: string | undefined;
   let hint: string | undefined;
   let nextCommand: string | undefined;
@@ -365,11 +395,10 @@ export async function executeAppOnce(opts: {
   let uiCheck: SilentUiCheckDiagnostic | undefined;
 
   if (emptyAnswer) {
-    // 1. 若带 responseData，优先从本次轨迹直接定位节点错误或 0 节点空跑
-    if (failedRespNodes.length > 0) {
-      const first = failedRespNodes[0]!;
+    if (failedNodes.length > 0) {
+      const first = failedNodes[0]!;
       rootCause = 'node_runtime_error';
-      hint = `工作流节点「${first.moduleName ?? first.nodeId}」执行报错：${String(first.errorText ?? first.error).slice(0, 200)}`;
+      hint = `工作流节点「${first.name}」执行报错：${first.error}`;
       nextCommand = `fastgpt run trace ${opts.appId} ${chatId}`;
     } else if (opts.client.cookieHeader) {
       try {
@@ -390,7 +419,6 @@ export async function executeAppOnce(opts: {
             )
             .catch(() => null);
           const vList = Array.isArray(versRaw) ? versRaw : versRaw?.list ?? [];
-          // 仅当 detail 明确无 publishedVersionId 且未见发布记录，或 detail 显式为 null/undefined 且无发布记录时判定未发布
           if (detail && 'publishedVersionId' in detail) {
             unpublished = !detail.publishedVersionId;
           } else {
@@ -403,9 +431,43 @@ export async function executeAppOnce(opts: {
           hint = '该应用尚未发布正式版本（publishedVersionId 为空），OpenAPI 调用会静默返回空回答';
           nextCommand = `fastgpt wf ver publish ${opts.appId}`;
         } else {
-          rootCause = 'empty_workflow_output';
-          hint = `应用已发布但返回空回答。请按可能性排查：① 当前 OpenAPI Key（来源：${keyInfo.source}）是否属于该实例/团队；② 工作流是否未执行到回复节点或中途报错`;
-          nextCommand = `fastgpt run trace ${opts.appId} ${chatId}`;
+          // 已发布却空回答且未传 --trace：自动补查一次本次会话最新节点轨迹，直接暴露如 "Input array length cannot be greater than 100" 等真因
+          let traceDataId: string | undefined;
+          if (opts.autoUiCheck !== false) {
+            const rec = await opts.client
+              .post<{ list?: Array<{ obj?: string; dataId?: string }> }>(
+                '/api/core/chat/record/getRecords_v2',
+                { appId: opts.appId, chatId, offset: 0, pageSize: 6 },
+                { timeoutMs: 5000, retries: 0 },
+              )
+              .catch(() => null);
+            const lastAi = [...(rec?.list ?? [])].reverse().find((r) => r.obj === 'AI');
+            if (lastAi?.dataId) {
+              traceDataId = lastAi.dataId;
+              const resNodes = await opts.client
+                .get<Array<Record<string, unknown>>>(
+                  `/api/core/chat/record/getResData?appId=${encodeURIComponent(opts.appId)}&chatId=${encodeURIComponent(chatId)}&dataId=${encodeURIComponent(lastAi.dataId)}`,
+                  { timeoutMs: 5000, retries: 0 },
+                )
+                .catch(() => null);
+              failedNodes = collectFailedTraceNodes(resNodes);
+            }
+          }
+
+          if (failedNodes.length > 0) {
+            const first = failedNodes[0]!;
+            rootCause = 'node_runtime_error';
+            hint = `工作流节点「${first.name}」执行报错：${first.error}`;
+            nextCommand = traceDataId
+              ? `fastgpt run trace ${opts.appId} ${chatId} ${traceDataId}`
+              : `fastgpt run trace ${opts.appId} ${chatId}`;
+          } else {
+            rootCause = 'empty_workflow_output';
+            hint = `应用已发布但返回空回答。请按可能性排查：① 当前 OpenAPI Key（来源：${keyInfo.source}）是否属于该实例/团队；② 工作流是否未执行到回复节点或中途报错`;
+            nextCommand = traceDataId
+              ? `fastgpt run trace ${opts.appId} ${chatId} ${traceDataId}`
+              : `fastgpt run trace ${opts.appId} ${chatId}`;
+          }
         }
       } catch (e) {
         diagnosticWarning = `空回答根因探测失败：${e instanceof Error ? e.message : String(e)}`;
@@ -419,7 +481,7 @@ export async function executeAppOnce(opts: {
   }
 
   // 当工作流无返回、存在节点报错或未替换变量时，静默执行一次画布 ui-check；仅画布报错时附带返回
-  if (emptyAnswer || failedRespNodes.length > 0 || unresolvedVars.length > 0) {
+  if (emptyAnswer || failedNodes.length > 0 || unresolvedVars.length > 0) {
     const found = await runSilentUiCheck();
     if (found) {
       uiCheck = found;
@@ -447,6 +509,7 @@ export async function executeAppOnce(opts: {
     ...(hint ? { hint } : {}),
     ...(nextCommand ? { next_command: nextCommand } : {}),
     ...(diagnosticWarning ? { diagnosticWarning } : {}),
+    ...(failedNodes.length > 0 ? { failedNodes } : {}),
     ...(uiCheck ? { uiCheck } : {}),
     ...(opts.detail && json.responseData ? { responseData: json.responseData } : {}),
   };

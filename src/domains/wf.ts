@@ -464,13 +464,17 @@ export function registerWfDomain(): void {
         const uiHint = res.uiCheck
           ? `；画布检测到报错（${res.uiCheck.verdict}）：${(res.uiCheck.offenders ?? []).map((o) => `${o.nodeId}(${o.issues.join('；')})`).join(' | ') || (res.uiCheck.pageErrors ?? []).join('；')}`
           : '';
+        const nodeErrHint = res.failedNodes?.length
+          ? `（节点报错：${res.failedNodes[0]!.name}: ${res.failedNodes[0]!.error}）`
+          : '';
         throw cliError('workflow_validate_failed', {
-          message: (res.emptyAnswer ? '工作流返回空回答' : `发现未替换变量：${res.unresolvedVars.join(', ')}`) + uiHint,
+          message: (res.emptyAnswer ? `工作流返回空回答${nodeErrHint}` : `发现未替换变量：${res.unresolvedVars.join(', ')}`) + uiHint,
           hint: res.hint,
           details: {
             appId,
             chatId: res.chatId,
             ...(res.rootCause ? { rootCause: res.rootCause } : {}),
+            ...(res.failedNodes?.length ? { failedNodes: res.failedNodes } : {}),
             unresolvedVars: res.unresolvedVars,
             answerPreview: res.answer.slice(0, 200),
             ...(res.uiCheck ? { uiCheck: res.uiCheck } : {}),
