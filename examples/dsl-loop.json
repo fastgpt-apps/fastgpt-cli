@@ -1,0 +1,59 @@
+{
+  "name": "最小循环示例（loopRun 顺序遍历 + 自定义输出）",
+  "nodes": [
+    {
+      "id": "n_start",
+      "type": "start"
+    },
+    {
+      "id": "n_mk",
+      "type": "code",
+      "name": "构造数组",
+      "code": "function main() { return { items: ['a', 'b', 'c'] }; }",
+      "outputs": [
+        { "key": "items", "valueType": "arrayAny" }
+      ]
+    },
+    {
+      "id": "n_loop",
+      "type": "loopRun",
+      "name": "顺序循环",
+      "loopInputArray": "n_mk:items",
+      "mode": "array",
+      "outputs": [
+        { "key": "lastResult", "value": "n_body:out", "valueType": "string" }
+      ]
+    },
+    {
+      "id": "n_ls",
+      "type": "loopRunStart",
+      "parent": "n_loop"
+    },
+    {
+      "id": "n_body",
+      "type": "code",
+      "name": "处理单项",
+      "parent": "n_loop",
+      "inputs": {
+        "item": "n_ls:currentItem",
+        "idx": "n_ls:currentIndex"
+      },
+      "code": "function main({ item, idx }) { return { out: 'processed:' + item + '@' + idx }; }",
+      "outputs": [
+        { "key": "out", "valueType": "string" }
+      ]
+    },
+    {
+      "id": "n_ans",
+      "type": "answer",
+      "name": "输出末轮结果",
+      "text": "n_loop:lastResult"
+    }
+  ],
+  "edges": [
+    ["n_start", "n_mk"],
+    ["n_mk", "n_loop"],
+    ["n_ls", "n_body"],
+    ["n_loop", "n_ans"]
+  ]
+}

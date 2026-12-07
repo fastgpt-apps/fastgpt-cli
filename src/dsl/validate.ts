@@ -114,6 +114,55 @@ export function validateWorkflow(
     }
     nodeMap.set(n.nodeId, n);
 
+    // 关键修复 A30/A32：规范化 loopRunStart / loopStart 的隐藏输入键（服务端实际读 loopStartInput / loopStartIndex）
+    if (n.flowNodeType === 'loopRunStart' || n.flowNodeType === 'loopStart') {
+      n.inputs = n.inputs ?? [];
+      for (const inp of n.inputs) {
+        if (inp.key === 'nestedStartInput') {
+          autoFixed.push({
+            where: `${n.nodeId}.inputs[nestedStartInput]`,
+            from: 'nestedStartInput',
+            to: 'loopStartInput',
+            reason: 'FastGPT 服务端运行时注入当前元素查找的是 key="loopStartInput"（非枚举名 nestedStartInput）',
+          });
+          inp.key = 'loopStartInput';
+        } else if (inp.key === 'nestedStartIndex') {
+          autoFixed.push({
+            where: `${n.nodeId}.inputs[nestedStartIndex]`,
+            from: 'nestedStartIndex',
+            to: 'loopStartIndex',
+            reason: 'FastGPT 服务端运行时注入当前序号查找的是 key="loopStartIndex"（非枚举名 nestedStartIndex）',
+          });
+          inp.key = 'loopStartIndex';
+        }
+      }
+      const inKeys = new Set(n.inputs.map((i) => i.key));
+      if (n.flowNodeType === 'loopRunStart' && !inKeys.has('loopRunMode')) {
+        n.inputs.unshift({ key: 'loopRunMode', label: '', valueType: 'string', selectedType: 'hidden', renderTypeList: ['hidden'], value: 'array' });
+        autoFixed.push({ where: `${n.nodeId}.inputs`, from: null, to: 'loopRunMode', reason: '补齐 loopRunStart 必需隐藏输入 loopRunMode' });
+      }
+      if (!inKeys.has('loopStartInput')) {
+        n.inputs.push({ key: 'loopStartInput', label: '', valueType: 'any', selectedType: 'hidden', renderTypeList: ['hidden'], value: '' });
+        autoFixed.push({ where: `${n.nodeId}.inputs`, from: null, to: 'loopStartInput', reason: '补齐循环起点必需隐藏输入 loopStartInput（否则运行时当前项为 undefined）' });
+      }
+      if (!inKeys.has('loopStartIndex')) {
+        n.inputs.push({ key: 'loopStartIndex', label: '', valueType: 'number', selectedType: 'hidden', renderTypeList: ['hidden'] });
+        autoFixed.push({ where: `${n.nodeId}.inputs`, from: null, to: 'loopStartIndex', reason: '补齐循环起点必需隐藏输入 loopStartIndex（否则运行时序号为 undefined）' });
+      }
+    } else if (n.flowNodeType === 'parallelRun') {
+      for (const inp of n.inputs ?? []) {
+        if (inp.key === 'parallelRunMaxRetry') {
+          autoFixed.push({
+            where: `${n.nodeId}.inputs[parallelRunMaxRetry]`,
+            from: 'parallelRunMaxRetry',
+            to: 'parallelRunMaxRetryTimes',
+            reason: 'FastGPT 服务端字段名为 parallelRunMaxRetryTimes',
+          });
+          inp.key = 'parallelRunMaxRetryTimes';
+        }
+      }
+    }
+
     const outMap = new Map<string, string>();
     // 关键修复 A30：若原生 JSON 的 loopRunStart / loopStart 未手写完整 outputs，补齐内置循环输出表
     if (n.flowNodeType === 'loopRunStart' && (!n.outputs || n.outputs.length === 0)) {
@@ -162,7 +211,7 @@ export function validateWorkflow(
     outputTypeMap.set(n.nodeId, outMap);
   }
 
-  // 0.5 循环容器作用域自动补齐（loopRun / parallelRun 的 childrenNodeIdList、子节点 parentNodeId 与 loopEndInput）
+  // 0.5 循环容器作用域自动补齐与子类型契约校验（A30 / A31 / A32）
   {
     const usedStarts = new Set<string>();
     const adj = new Map<string, string[]>();
@@ -176,7 +225,13 @@ export function validateWorkflow(
       if (!listInput) continue;
       const startType = par.flowNodeType === 'parallelRun' ? 'loopStart' : 'loopRunStart';
       const endType = par.flowNodeType === 'parallelRun' ? 'loopEnd' : null;
-      const outside = new Set(adj.get(par.nodeId) ?? []);
+      // 排除容器直接指向的外部下游节点（同时保留误连到循环起点的情形以便后续 A31 精准报跨作用域边错误）
+      const outside = new Set(
+        (adj.get(par.nodeId) ?? []).filter((t) => {
+          const tn = nodeMap.get(t);
+          return tn && tn.flowNodeType !== startType && (tn as Record<string, unknown>).parentNodeId !== par.nodeId;
+        }),
+      );
       const declared = Array.isArray(listInput.value) ? (listInput.value as string[]) : [];
 
       let startId = declared[0];
@@ -189,7 +244,7 @@ export function validateWorkflow(
       if (!startId || nodeMap.get(startId)?.flowNodeType !== startType) continue;
       usedStarts.add(startId);
 
-      // BFS 收集从循环起点沿边可达的循环体节点（排除容器外部下游节点）
+      // BFS 收集从循环起点沿边可达的循环体节点（排除容器本身与外部节点，防止闭环吞掉外层）
       const chain: string[] = [];
       const queue: string[] = [startId];
       const seen = new Set<string>([startId]);
@@ -198,10 +253,21 @@ export function validateWorkflow(
         chain.push(cur);
         if (endType && nodeMap.get(cur)?.flowNodeType === endType) continue;
         for (const nxt of adj.get(cur) ?? []) {
-          if (nodeMap.has(nxt) && !seen.has(nxt) && !outside.has(nxt)) {
+          if (nxt === par.nodeId) continue;
+          const nxtNode = nodeMap.get(nxt);
+          if (!nxtNode) continue;
+          if (nxtNode.flowNodeType === 'workflowStart' || nxtNode.flowNodeType === 'pluginInput') continue;
+          if (!seen.has(nxt) && !outside.has(nxt)) {
             seen.add(nxt);
             queue.push(nxt);
           }
+        }
+      }
+      // 已显式声明 parentNodeId === par.nodeId 的节点也并入 childrenNodeIdList
+      for (const n of nodes) {
+        if ((n as Record<string, unknown>).parentNodeId === par.nodeId && !seen.has(n.nodeId)) {
+          seen.add(n.nodeId);
+          chain.push(n.nodeId);
         }
       }
 
@@ -228,10 +294,48 @@ export function validateWorkflow(
         }
       }
 
+      // 校验容器与子节点类型匹配（防把 loopEnd 塞进 loopRun，或 parallelRun 缺 loopEnd）
+      const childNodes = chain.map((cid) => nodeMap.get(cid)).filter(Boolean) as FlowNode[];
+      if (par.flowNodeType === 'loopRun') {
+        for (const cn of childNodes) {
+          if (cn.flowNodeType === 'loopEnd' || cn.flowNodeType === 'loopStart') {
+            issues.push({
+              code: 'container_child_mismatch',
+              severity: 'error',
+              where: `${par.nodeId}.${cn.nodeId}`,
+              message: `loopRun 容器内不应包含 "${cn.flowNodeType}" 节点（loopStart/loopEnd 仅属于 parallelRun）`,
+              fix: '删除 loopEnd；如需产出结果给下游请使用 loopRun 的 outputs 自定义输出，或改用 parallelRun + loopStart + loopEnd',
+            });
+          }
+        }
+      } else if (par.flowNodeType === 'parallelRun') {
+        for (const cn of childNodes) {
+          if (cn.flowNodeType === 'loopRunStart' || cn.flowNodeType === 'loopRunBreak') {
+            issues.push({
+              code: 'container_child_mismatch',
+              severity: 'error',
+              where: `${par.nodeId}.${cn.nodeId}`,
+              message: `parallelRun 容器内不应包含 "${cn.flowNodeType}"（请使用 loopStart + loopEnd）`,
+              fix: '替换为 loopStart 与 loopEnd',
+            });
+          }
+        }
+        if (!childNodes.some((cn) => cn.flowNodeType === 'loopEnd')) {
+          issues.push({
+            code: 'container_child_mismatch',
+            severity: 'error',
+            where: par.nodeId,
+            message: 'parallelRun 容器内缺少 loopEnd 终点节点（运行时所有任务都会报 parallel_task_not_reach_end）',
+            fix: '在循环体末尾添加 loopEnd 节点并将最后一个循环体节点连向 loopEnd',
+          });
+        }
+      }
+
       // parallelRun 的 loopEnd 若未填 loopEndInput，自动接入倒数第二个节点的首个有效输出
-      const endNode = nodeMap.get(chain[chain.length - 1]!);
-      const prevNode = chain.length >= 2 ? nodeMap.get(chain[chain.length - 2]!) : undefined;
-      if (endNode?.flowNodeType === 'loopEnd' && prevNode) {
+      const endNode = childNodes.find((cn) => cn.flowNodeType === 'loopEnd');
+      const endIdx = endNode ? chain.indexOf(endNode.nodeId) : -1;
+      const prevNode = endIdx >= 1 ? nodeMap.get(chain[endIdx - 1]!) : undefined;
+      if (endNode && prevNode) {
         const inp = (endNode.inputs ?? []).find((i) => i.key === 'loopEndInput');
         if (inp && (!Array.isArray(inp.value) || inp.value.length !== 2)) {
           const out =
@@ -516,16 +620,39 @@ export function validateWorkflow(
     }
   }
 
-  // 8. 连线端点与 handle 合法性
+  // 8. 连线端点、handle 与同作用域合法性（A31：强拦截容器↔子节点跨作用域边）
   for (const e of edges) {
-    if (!nodeMap.has(e.source)) {
+    const src = nodeMap.get(e.source);
+    const tgt = nodeMap.get(e.target);
+    if (!src) {
       issues.push({ code: 'edge_source_missing', severity: 'error', where: `${e.source}->${e.target}`, message: `连线起点节点 "${e.source}" 不存在` });
     }
-    if (!nodeMap.has(e.target)) {
+    if (!tgt) {
       issues.push({ code: 'edge_target_missing', severity: 'error', where: `${e.source}->${e.target}`, message: `连线终点节点 "${e.target}" 不存在` });
     }
     if (!e.sourceHandle || !e.targetHandle) {
       issues.push({ code: 'edge_handle_missing', severity: 'error', where: `${e.source}->${e.target}`, message: '连线缺少 sourceHandle 或 targetHandle' });
+    }
+    if (src && tgt) {
+      const srcParent = String((src as Record<string, unknown>).parentNodeId ?? '');
+      const tgtParent = String((tgt as Record<string, unknown>).parentNodeId ?? '');
+      if (srcParent !== tgtParent) {
+        let detailMsg: string;
+        if (tgtParent === e.source) {
+          detailMsg = `禁止从容器 "${e.source}" 连向内部子节点 "${e.target}"（FastGPT 通过 childrenNodeIdList 自动触发循环起点，跨作用域连边会导致运行时只跑 1 次或报 parallel_task_not_reach_end）`;
+        } else if (srcParent === e.target) {
+          detailMsg = `禁止从循环体内部 "${e.source}" 连回容器 "${e.target}"（闭环边会导致外层容器永远等待而空回答或任务失败）`;
+        } else {
+          detailMsg = `节点 "${e.source}"（作用域：${srcParent || 'root'}）与 "${e.target}"（作用域：${tgtParent || 'root'}）不在同一流程作用域，FastGPT 禁止跨作用域连边`;
+        }
+        issues.push({
+          code: 'container_cross_scope_edge',
+          severity: 'error',
+          where: `${e.source}->${e.target}`,
+          message: detailMsg,
+          fix: `删除跨作用域边 ${e.source}->${e.target}；正确结构：外层连 上游→容器→下游，内层只连 循环起点→循环体[→loopEnd]`,
+        });
+      }
     }
   }
 

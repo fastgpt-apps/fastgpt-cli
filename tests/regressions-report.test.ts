@@ -396,7 +396,10 @@ describe('本轮 Bug 修复与 R2 新功能回归测试 (A21–A28 / R2)', () =>
           name: '循环开始',
           flowNodeType: 'loopRunStart',
           position: { x: 0, y: 0 },
-          inputs: [],
+          inputs: [
+            { key: 'nestedStartInput', valueType: 'any', value: '' },
+            { key: 'nestedStartIndex', valueType: 'number' },
+          ],
           outputs: [],
         },
         {
@@ -412,5 +415,89 @@ describe('本轮 Bug 修复与 R2 新功能回归测试 (A21–A28 / R2)', () =>
     );
     expect(nativeRes.ok).toBe(true);
     expect(nativeRes.nodes[1]!.outputs[0]!.id).toBe('ans');
+    // A30/A32: 误写的 nestedStartInput/nestedStartIndex 自动规范化为服务端真实键名 loopStartInput/loopStartIndex
+    const lsInputKeys = nativeRes.nodes[0]!.inputs.map((i) => i.key);
+    expect(lsInputKeys).toContain('loopStartInput');
+    expect(lsInputKeys).toContain('loopStartIndex');
+    expect(lsInputKeys).not.toContain('nestedStartInput');
+  });
+
+  test('A31/A32/A33: 拦截跨作用域边(par2/par3)与容器错配，支持 loopRun 自定义输出给下游', () => {
+    // 1. par1（正确边结构）通过 lint，parallelRun 使用官方字段名 parallelRunMaxRetryTimes
+    const par1 = buildFromDsl({
+      nodes: [
+        { id: 'n_start', type: 'start' },
+        { id: 'n_mk', type: 'code', code: 'function main(){ return { items: ["a","b"] }; }', outputs: [{ key: 'items', valueType: 'arrayAny' }] },
+        { id: 'n_par', type: 'parallelRun', loopInputArray: 'n_mk:items' },
+        { id: 'n_ls', type: 'loopStart', parent: 'n_par' },
+        { id: 'n_echo', type: 'code', parent: 'n_par', inputs: { item: 'n_ls:loopStartInput' }, code: 'function main({item}){ return { out: item }; }', outputs: [{ key: 'out', valueType: 'string' }] },
+        { id: 'n_le', type: 'loopEnd', parent: 'n_par', input: 'n_echo:out' },
+        { id: 'n_ans', type: 'answer', text: 'n_par:parallelStatus' },
+      ],
+      edges: [
+        ['n_start', 'n_mk'],
+        ['n_mk', 'n_par'],
+        ['n_ls', 'n_echo'],
+        ['n_echo', 'n_le'],
+        ['n_par', 'n_ans'],
+      ],
+    });
+    const par1Res = validateWorkflow(par1.nodes, par1.edges);
+    expect(par1Res.ok).toBe(true);
+    const parNode = par1Res.nodes.find((n) => n.nodeId === 'n_par')!;
+    expect(parNode.inputs.some((i) => i.key === 'parallelRunMaxRetryTimes')).toBe(true);
+
+    // 2. par2（n_par->n_ls + n_le->n_par 闭环）和 par3（仅 n_le->n_par）必须被 container_cross_scope_edge 拦截
+    const par2 = buildFromDsl({
+      nodes: [
+        { id: 'n_start', type: 'start' },
+        { id: 'n_mk', type: 'code', code: 'function main(){ return { items: ["a"] }; }', outputs: [{ key: 'items', valueType: 'arrayAny' }] },
+        { id: 'n_par', type: 'parallelRun', loopInputArray: 'n_mk:items' },
+        { id: 'n_ls', type: 'loopStart', parent: 'n_par' },
+        { id: 'n_echo', type: 'code', parent: 'n_par', inputs: { item: 'n_ls:loopStartInput' }, code: 'function main({item}){ return { out: item }; }', outputs: [{ key: 'out', valueType: 'string' }] },
+        { id: 'n_le', type: 'loopEnd', parent: 'n_par', input: 'n_echo:out' },
+      ],
+      edges: [
+        ['n_start', 'n_mk'],
+        ['n_mk', 'n_par'],
+        ['n_par', 'n_ls'],
+        ['n_ls', 'n_echo'],
+        ['n_echo', 'n_le'],
+        ['n_le', 'n_par'],
+      ],
+    });
+    const par2Res = validateWorkflow(par2.nodes, par2.edges);
+    expect(par2Res.ok).toBe(false);
+    const crossErrs = par2Res.issues.filter((i) => i.code === 'container_cross_scope_edge');
+    expect(crossErrs.length).toBe(2);
+
+    // 3. loopRun 里误塞 loopEnd 必须被 container_child_mismatch 拦截
+    const badLoop = buildFromDsl({
+      nodes: [
+        { id: 'n_start', type: 'start' },
+        { id: 'n_mk', type: 'code', code: 'function main(){ return { items: ["a"] }; }', outputs: [{ key: 'items', valueType: 'arrayAny' }] },
+        { id: 'n_loop', type: 'loopRun', loopInputArray: 'n_mk:items' },
+        { id: 'n_ls', type: 'loopRunStart', parent: 'n_loop' },
+        { id: 'n_le', type: 'loopEnd', parent: 'n_loop' },
+      ],
+      edges: [
+        ['n_start', 'n_mk'],
+        ['n_mk', 'n_loop'],
+        ['n_ls', 'n_le'],
+      ],
+    });
+    const badLoopRes = validateWorkflow(badLoop.nodes, badLoop.edges);
+    expect(badLoopRes.ok).toBe(false);
+    expect(badLoopRes.issues.some((i) => i.code === 'container_child_mismatch')).toBe(true);
+
+    // 4. A33: examples/dsl-loop.json（loopRun 自定义输出 lastResult 给下游 n_ans）必须 100% 通过 lint
+    const loopExample = JSON.parse(fs.readFileSync(path.resolve(import.meta.dir, '../examples/dsl-loop.json'), 'utf8'));
+    const builtLoop = buildFromDsl(loopExample);
+    const loopRes = validateWorkflow(builtLoop.nodes, builtLoop.edges);
+    expect(loopRes.ok).toBe(true);
+    const lr = loopRes.nodes.find((n) => n.nodeId === 'n_loop')!;
+    expect(lr.inputs.some((i) => i.key === 'loopCustomOutputs')).toBe(true);
+    expect(lr.inputs.some((i) => i.key === 'lastResult' && i.canEdit === true)).toBe(true);
+    expect(lr.outputs.some((o) => o.key === 'lastResult' && o.type === 'dynamic' && o.id === 'lastResult')).toBe(true);
   });
 });

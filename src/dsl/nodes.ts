@@ -783,15 +783,44 @@ defineNode({
   type: 'loopRun',
   flowNodeType: 'loopRun',
   category: 'container',
-  summary: '循环运行容器节点（4.18 标准 loopRunInputArray，循环体内用 loopRunStart 的 currentItem / currentIndex）',
+  summary:
+    '顺序循环容器（4.18 标准 loopRunInputArray；支持 outputs 自定义输出快照给下游；禁止连容器↔子节点跨作用域边，循环体内不要放 loopEnd）',
   requiredFields: ['loopInputArray'],
-  optionalFields: { mode: 'array|conditional（默认 array）' },
+  optionalFields: {
+    mode: 'array|conditional（默认 array）',
+    outputs: 'Array<{key,value,valueType?,label?}>（自定义输出：每轮读取引用快照，最终把末轮结果输出给下游）',
+  },
   refFields: ['loopInputArray'],
-  outputs: ['errorText'],
-  example: { id: 'n_loop', type: 'loopRun', loopInputArray: 'n_code:items', mode: 'array' },
+  outputs: ['errorText', '<customOutput.key>'],
+  example: {
+    id: 'n_loop',
+    type: 'loopRun',
+    loopInputArray: 'n_code:items',
+    mode: 'array',
+    outputs: [{ key: 'lastOut', value: 'n_body:out', valueType: 'string' }],
+  },
   build: (id, o) => {
     if (!o.loopInputArray) throw cliError('bad_usage', { message: 'loopRun 需要 loopInputArray 引用' });
     const mode = String(o.mode ?? 'array');
+    const customDefs = Array.isArray(o.outputs) ? (o.outputs as Array<Record<string, unknown>>) : [];
+    const customInputs: FlowNodeIO[] = customDefs.map((d) => ({
+      key: String(d.key),
+      label: String(d.label || d.key),
+      valueType: String(d.valueType || 'any'),
+      required: false,
+      canEdit: true,
+      renderTypeList: ['reference'],
+      selectedType: 'reference',
+      value: d.value !== undefined ? normalizeRef(d.value) : [],
+    }));
+    const customOutputs: FlowNodeIO[] = customDefs.map((d) => ({
+      id: String(d.id ?? d.key),
+      key: String(d.key),
+      label: String(d.label || d.key),
+      valueType: String(d.valueType || 'any'),
+      type: 'dynamic',
+    }));
+
     return baseNode(
       id,
       'loopRun',
@@ -822,6 +851,22 @@ defineNode({
           value: normalizeRef(o.loopInputArray),
         },
         {
+          key: 'loopCustomOutputs',
+          label: '循环输出',
+          valueType: 'dynamic',
+          required: false,
+          renderTypeList: ['addInputParam'],
+          selectedType: 'addInputParam',
+          customInputConfig: {
+            selectValueTypeList: CODE_CUSTOM_INPUT_TYPES,
+            showDescription: false,
+            showDefaultValue: false,
+            hideBottomDivider: true,
+          },
+          value: [],
+        },
+        ...customInputs,
+        {
           key: 'childrenNodeIdList',
           label: '',
           valueType: 'arrayString',
@@ -830,7 +875,10 @@ defineNode({
           value: [],
         },
       ],
-      [{ id: 'errorText', key: 'errorText', label: '错误信息', valueType: 'string', type: 'error' }],
+      [
+        { id: 'errorText', key: 'errorText', label: '错误信息', valueType: 'string', type: 'error' },
+        ...customOutputs,
+      ],
       { showStatus: true, catchError: false },
     );
   },
@@ -840,7 +888,8 @@ defineNode({
   type: 'loopRunStart',
   flowNodeType: 'loopRunStart',
   category: 'container',
-  summary: 'loopRun 循环体起点（循环体下游通过 ["<本节点id>", "currentItem"] / "currentIndex" / "currentIteration" 获取当前项）',
+  summary:
+    'loopRun 循环体起点（下游用 ["<id>","currentItem"] / "currentIndex"(0-based) / "currentIteration"(1-based)；禁止连 loopRun → loopRunStart 边）',
   requiredFields: [],
   optionalFields: { parent: '所属 loopRun 节点 ID（可省略，lint 自动推断）', mode: 'array|conditional（默认 array）' },
   refFields: [],
@@ -854,9 +903,10 @@ defineNode({
       '循环开始',
       o,
       [
+        // 关键修复 A30/A32：FastGPT constants.ts 中 NodeInputKeyEnum.nestedStartInput='loopStartInput'、nestedStartIndex='loopStartIndex'
         { key: 'loopRunMode', label: '', valueType: 'string', selectedType: 'hidden', renderTypeList: ['hidden'], value: mode },
-        { key: 'nestedStartInput', label: '', valueType: 'arrayAny', selectedType: 'hidden', renderTypeList: ['hidden'], value: [] },
-        { key: 'nestedStartIndex', label: '', valueType: 'number', selectedType: 'hidden', renderTypeList: ['hidden'], value: 0 },
+        { key: 'loopStartInput', label: '', valueType: 'any', selectedType: 'hidden', renderTypeList: ['hidden'], value: '' },
+        { key: 'loopStartIndex', label: '', valueType: 'number', selectedType: 'hidden', renderTypeList: ['hidden'] },
       ],
       [
         { id: 'currentIndex', key: 'currentIndex', label: '当前序号', valueType: 'number', type: 'static' },
@@ -890,9 +940,10 @@ defineNode({
   type: 'parallelRun',
   flowNodeType: 'parallelRun',
   category: 'container',
-  summary: '并行执行容器节点（配合 loopStart … loopEnd 并发遍历数组）',
+  summary:
+    '并行执行容器（配合 loopStart … loopEnd 并发遍历数组；禁止连容器↔子节点边，外层连 上游→parallelRun→下游，内层连 loopStart→循环体→loopEnd）',
   requiredFields: ['loopInputArray'],
-  optionalFields: { maxConcurrency: 'number(1~10，默认 10)', maxRetry: 'number(默认 2)' },
+  optionalFields: { maxConcurrency: 'number(1~10，默认 5)', maxRetry: 'number(0~5，默认 3)' },
   refFields: ['loopInputArray'],
   outputs: ['parallelSuccessResults', 'parallelFullResults', 'parallelStatus'],
   example: { id: 'n_par', type: 'parallelRun', loopInputArray: 'n_code:items', maxConcurrency: 5 },
@@ -925,16 +976,16 @@ defineNode({
           required: true,
           selectedType: 'numberInput',
           renderTypeList: ['numberInput'],
-          value: Number(o.maxConcurrency ?? 10),
+          value: Number(o.maxConcurrency ?? 5),
         },
         {
-          key: 'parallelRunMaxRetry',
+          key: 'parallelRunMaxRetryTimes',
           label: '最大重试次数',
           valueType: 'number',
           required: true,
           selectedType: 'numberInput',
           renderTypeList: ['numberInput'],
-          value: Number(o.maxRetry ?? 2),
+          value: Number(o.maxRetry ?? 3),
         },
         {
           key: 'childrenNodeIdList',
@@ -959,7 +1010,8 @@ defineNode({
   type: 'loopStart',
   flowNodeType: 'loopStart',
   category: 'container',
-  summary: 'parallelRun 循环体起点（下游通过 ["<本节点id>", "loopStartInput"] / "loopStartIndex" 获取当前项）',
+  summary:
+    'parallelRun 循环体起点（下游用 ["<id>","loopStartInput"] / "loopStartIndex"(1-based)；禁止连 parallelRun → loopStart 边）',
   requiredFields: [],
   optionalFields: { parent: '所属 parallelRun 节点 ID（可省略，lint 自动推断）' },
   refFields: [],

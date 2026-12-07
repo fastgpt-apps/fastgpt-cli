@@ -34,6 +34,18 @@ fastgpt wf push examples/dsl-basic.json --app <id>   # 更新已有应用并发�
 - `<YOUR_APP_ID>`
 - `<YOUR_LLM_MODEL_OBJECT_ID>`
 
+## `dsl-loop.json`
+
+顺序循环容器最小可运行示例（`loopRun` + `loopRunStart` + 自定义输出 `outputs`），零外部依赖可直接 `--shadow` 试跑：
+
+```bash
+fastgpt wf ship examples/dsl-loop.json --shadow --skip ui -q "go"
+```
+
+> **循环容器连边铁律**：外层只连 `上游 → 容器 → 下游`，内层只连 `循环起点 → 循环体 [→ loopEnd]`；禁止连 `容器 → 循环起点` 或 `循环体/loopEnd → 容器` 跨作用域闭环边。
+> - `loopRun`（顺序循环）：起点用 `loopRunStart`（`currentItem` / `currentIndex` 0-based），**无 `loopEnd`**，通过容器 `outputs` 输出末轮快照给下游。
+> - `parallelRun`（并发循环）：起点用 `loopStart`（`loopStartInput` / `loopStartIndex` 1-based），末尾必须接 `loopEnd`，自动汇总 `parallelSuccessResults` / `parallelFullResults` / `parallelStatus`。
+
 ## 关于 `modelId`
 
 `modelId` 是 24 位十六进制 ObjectId，不是模型名称。获取当前实例真实可用 `modelId`：
