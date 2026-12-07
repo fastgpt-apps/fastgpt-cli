@@ -76,6 +76,10 @@ fastgpt schema chat
 # 一键端到端交付（影子应用试跑并在结束后自动清理）
 fastgpt wf ship examples/dsl-basic.json --shadow
 
+# 创建并测试工具工作流（type: plugin，含 pluginInput 自动识别，支持 --vars 验证 pluginOutput）
+fastgpt wf ship examples/dsl-plugin.json --vars '{"a":7,"b":6}'
+fastgpt wf ls --type plugin
+
 # 更新已有应用并同步配置云端定时触发（走 FastGPT 原生 scheduledTriggerConfig）
 fastgpt wf push wf.json --app <appId> -m "更新分类提示词" --cron "0 */5 * * *" --cron-tz Asia/Shanghai
 
@@ -91,7 +95,7 @@ fastgpt wf get <appId> --out wf.json
 ### 对话执行、本地文件直传与批量处理
 
 ```bash
-# 本地文件直传 FastGPT 会话存储并执行工作流（无需公网隧道）
+# 本地文件直传 FastGPT 会话存储并执行工作流（无返回或报错时自动静默执行日志节点诊断与画布 ui-check）
 fastgpt run <appId> -q "请总结这份文档" --file-local ./doc.md --timeout 300
 
 # 单进程并发批量执行 + 自动重试 + JSONL 断点续跑

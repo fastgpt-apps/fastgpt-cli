@@ -286,6 +286,7 @@ export interface RunOnceResult {
   appId: string;
   chatId: string;
   answer: string;
+  pluginOutput?: Record<string, unknown>;
   unresolvedVars: string[];
   emptyAnswer: boolean;
   elapsedMs: number;
@@ -298,6 +299,18 @@ export interface RunOnceResult {
   logCheck?: SilentLogCheckDiagnostic;
   uiCheck?: SilentUiCheckDiagnostic;
   responseData?: Array<Record<string, unknown>>;
+}
+
+/** 从节点执行明细中提取工具工作流（pluginOutput）返回值 */
+export function extractPluginOutput(nodes: Array<Record<string, unknown>> | null | undefined): Record<string, unknown> | undefined {
+  if (!Array.isArray(nodes)) return undefined;
+  for (let i = nodes.length - 1; i >= 0; i--) {
+    const n = nodes[i]!;
+    if (n.moduleType === 'pluginOutput' && n.pluginOutput && typeof n.pluginOutput === 'object' && !Array.isArray(n.pluginOutput)) {
+      return n.pluginOutput as Record<string, unknown>;
+    }
+  }
+  return undefined;
 }
 
 /** 调用 OpenAPI /api/v1/chat/completions 执行一次对话（支持 --file / --file-local 与失败静默 log-check + ui-check） */
@@ -313,6 +326,8 @@ export async function executeAppOnce(opts: {
   files?: string[];
   localFiles?: string[];
   detail?: boolean;
+  /** 目标为工具工作流（type="plugin"）时开启，内部请求 detail=true 以解析 pluginOutput */
+  expectPlugin?: boolean;
   timeoutSec?: number;
   /** 工作流无返回或报错时是否静默执行一次画布 ui-check（默认 true；run batch 关闭） */
   autoUiCheck?: boolean;
@@ -370,7 +385,7 @@ export async function executeAppOnce(opts: {
   const reqBody = JSON.stringify({
     chatId,
     stream: false,
-    detail: Boolean(opts.detail),
+    detail: Boolean(opts.detail || opts.expectPlugin),
     variables: opts.variables ?? {},
     messages: [{ role: 'user', content }],
     appId: opts.appId,
@@ -499,10 +514,19 @@ export async function executeAppOnce(opts: {
       },
     });
   }
-  const answer = extractAnswerText(json.choices?.[0]?.message?.content);
+  const respNodes = Array.isArray(json.responseData) ? json.responseData : [];
+  const pluginOutput = extractPluginOutput(respNodes);
+  let answer = extractAnswerText(json.choices?.[0]?.message?.content);
+  if (!answer.trim() && pluginOutput && Object.keys(pluginOutput).length > 0) {
+    // 工具工作流（type="plugin"）的返回值位于 pluginOutput 节点，而非 choices[0].message.content
+    const keys = Object.keys(pluginOutput);
+    answer =
+      keys.length === 1 && typeof pluginOutput[keys[0]!] === 'string'
+        ? String(pluginOutput[keys[0]!])
+        : JSON.stringify(pluginOutput);
+  }
   const unresolvedVars = [...new Set(answer.match(UNRESOLVED_VAR_RE) ?? [])];
   const emptyAnswer = answer.trim().length === 0;
-  const respNodes = Array.isArray(json.responseData) ? json.responseData : [];
   const inlineFailedNodes = collectFailedTraceNodes(respNodes);
   const hasFailure = emptyAnswer || unresolvedVars.length > 0 || inlineFailedNodes.length > 0;
 
@@ -591,10 +615,11 @@ export async function executeAppOnce(opts: {
   }
 
   return {
-    ok: unresolvedVars.length === 0 && !emptyAnswer,
+    ok: unresolvedVars.length === 0 && !emptyAnswer && inlineFailedNodes.length === 0,
     appId: opts.appId,
     chatId,
     answer,
+    ...(pluginOutput ? { pluginOutput } : {}),
     unresolvedVars,
     emptyAnswer,
     elapsedMs: Date.now() - t0,

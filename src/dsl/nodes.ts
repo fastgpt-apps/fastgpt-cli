@@ -80,8 +80,11 @@ export function normalizeRef(v: unknown): [string, string] | unknown {
   return v;
 }
 
-/** 自动生成合法 handle 的连线构造器 */
+/** 自动生成合法 handle 的连线构造器（支持 selectedTools 工具挂载边） */
 export function edge(source: string, target: string, sourceHandleSuffix?: string): FlowEdge {
+  if (sourceHandleSuffix === 'selectedTools') {
+    return { source, target, sourceHandle: 'selectedTools', targetHandle: 'selectedTools' };
+  }
   const sourceHandle = sourceHandleSuffix
     ? `${source}-source-${sourceHandleSuffix}`
     : `${source}-source-right`;
@@ -166,23 +169,37 @@ defineNode({
   type: 'pluginInput',
   flowNodeType: 'pluginInput',
   category: 'entry',
-  summary: '插件/工具入口节点，定义入参列表',
+  summary: '插件/工具工作流入口节点（4.18 契约：入参同时写入 inputs 与 outputs）',
   requiredFields: [],
-  optionalFields: { params: 'Array<{key,valueType?,required?,desc?}>' },
+  optionalFields: { params: 'Array<{key,valueType?,required?,label?,desc?}>' },
   refFields: [],
   outputs: ['<param.key>'],
-  example: { id: 'n_in', type: 'pluginInput', params: [{ key: 'query', valueType: 'string', required: true }] },
+  example: {
+    id: 'n_in',
+    type: 'pluginInput',
+    params: [{ key: 'query', valueType: 'string', required: true, label: '检索问题' }],
+  },
   build: (id, o) => {
     const params = Array.isArray(o.params) ? (o.params as Array<Record<string, unknown>>) : [];
+    const inputs: FlowNodeIO[] = params.map((p) => ({
+      key: String(p.key),
+      label: String(p.label || p.desc || p.key),
+      valueType: String(p.valueType || 'string'),
+      required: p.required !== false,
+      selectedType: 'input',
+      renderTypeList: ['input'],
+      ...(p.desc || p.description ? { description: String(p.desc || p.description) } : {}),
+    }));
     const outputs: FlowNodeIO[] = params.map((p) => ({
       id: String(p.key),
       key: String(p.key),
-      label: String(p.label || p.key),
+      type: 'static',
       valueType: String(p.valueType || 'string'),
-      required: p.required !== false,
-      description: String(p.desc || ''),
+      label: String(p.label || p.desc || p.key),
     }));
-    return baseNode(id, 'pluginInput', '插件输入', o, [], outputs);
+    return baseNode(id, 'pluginInput', '输入', o, inputs, outputs, {
+      avatar: 'core/workflow/template/pluginInput',
+    });
   },
 });
 
@@ -190,19 +207,52 @@ defineNode({
   type: 'pluginOutput',
   flowNodeType: 'pluginOutput',
   category: 'entry',
-  summary: '插件/工具出口节点，将上游输出映射为插件返回值',
+  summary: '插件/工具工作流出口节点，将上游输出映射为工具返回值',
   requiredFields: ['from'],
-  optionalFields: { outputs: 'Array<{key,from,valueType?}>' },
+  optionalFields: {
+    key: 'string（单输出时的键名，默认 result）',
+    valueType: 'string（单输出时的值类型，默认 string）',
+    outputs: 'Array<{key,from,valueType?,label?}>',
+  },
   refFields: ['from'],
   outputs: [],
   example: { id: 'n_out', type: 'pluginOutput', from: 'n_code:result' },
   build: (id, o) => {
     const outs = Array.isArray(o.outputs) ? (o.outputs as Array<Record<string, unknown>>) : null;
     if (!outs && !o.from) throw cliError('bad_usage', { message: 'pluginOutput 需要 from 或 outputs' });
+    const makeOutInput = (key: string, label: string, valueType: string, val: unknown): FlowNodeIO => {
+      const norm = normalizeRef(val);
+      const isRef = Array.isArray(norm) && norm.length === 2;
+      return {
+        key,
+        label,
+        valueType,
+        required: true,
+        selectedType: isRef ? 'reference' : 'input',
+        renderTypeList: isRef ? ['agentGenerated', 'reference'] : ['input', 'reference'],
+        value: norm ?? '',
+      };
+    };
     const inputs: FlowNodeIO[] = outs
-      ? outs.map((item) => refInput(String(item.key), String(item.label || item.key), String(item.valueType || 'string'), item.from))
-      : [refInput('result', '结果', 'string', o.from)];
-    return baseNode(id, 'pluginOutput', '插件输出', o, inputs, []);
+      ? outs.map((item) =>
+          makeOutInput(
+            String(item.key),
+            String(item.label || item.key),
+            String(item.valueType || 'string'),
+            item.from,
+          ),
+        )
+      : [
+          makeOutInput(
+            String(o.key || 'result'),
+            String(o.label || '结果'),
+            String(o.valueType || 'string'),
+            o.from,
+          ),
+        ];
+    return baseNode(id, 'pluginOutput', '输出', o, inputs, [], {
+      avatar: 'core/workflow/template/pluginOutput',
+    });
   },
 });
 
@@ -632,12 +682,25 @@ defineNode({
   type: 'toolCall',
   flowNodeType: 'tools',
   category: 'tool',
-  summary: 'AI 工具调用节点（连接 pluginModule / tool / toolParams）',
+  summary: 'AI 工具调用节点（用 ["<id>","<toolId>","selectedTools"] 边挂载 pluginModule / tool / toolParams）',
   requiredFields: ['modelId'],
-  optionalFields: { systemPrompt: 'string（兼容别名 prompt）', userChatInput: 'ref|string（兼容别名 question）', isResponseAnswerText: 'boolean' },
+  optionalFields: {
+    systemPrompt: 'string（兼容别名 prompt）',
+    userChatInput: 'ref|string（兼容别名 question）',
+    isResponseAnswerText: 'boolean（兼容别名 responseText，默认 false）',
+    history: 'number（默认 6）',
+    temperature: 'number',
+    maxToken: 'number',
+  },
   refFields: ['userChatInput', 'question'],
-  outputs: ['answerText'],
-  example: { id: 'n_tc', type: 'toolCall', modelId: '<24位ObjectId>', userChatInput: 'n_start:userChatInput' },
+  outputs: ['answerText', 'system_error_text'],
+  example: {
+    id: 'n_tc',
+    type: 'toolCall',
+    modelId: '<24位ObjectId>',
+    systemPrompt: '按需调用挂载的工具回答问题',
+    userChatInput: 'n_start:userChatInput',
+  },
   build: (id, o) =>
     baseNode(
       id,
@@ -645,20 +708,188 @@ defineNode({
       '工具调用',
       o,
       [
-        { key: 'modelId', label: 'AI 模型', valueType: 'string', renderTypeList: ['selectLLMModel', 'reference'], required: true, value: o.modelId ?? '' },
-        { key: 'systemPrompt', label: '系统提示词', valueType: 'string', renderTypeList: ['textarea'], value: o.systemPrompt ?? o.prompt ?? '' },
+        {
+          key: 'modelId',
+          label: 'AI 模型',
+          valueType: 'string',
+          selectedType: 'settingLLMModel',
+          renderTypeList: ['settingLLMModel', 'reference'],
+          required: true,
+          value: o.modelId ?? '',
+        },
+        {
+          key: 'temperature',
+          label: '',
+          valueType: 'number',
+          selectedType: 'hidden',
+          renderTypeList: ['hidden'],
+          ...(o.temperature !== undefined ? { value: Number(o.temperature) } : {}),
+        },
+        {
+          key: 'maxToken',
+          label: '',
+          valueType: 'number',
+          selectedType: 'hidden',
+          renderTypeList: ['hidden'],
+          ...(o.maxToken !== undefined ? { value: Number(o.maxToken) } : {}),
+        },
+        {
+          key: 'isResponseAnswerText',
+          label: '',
+          valueType: 'boolean',
+          selectedType: 'hidden',
+          renderTypeList: ['hidden'],
+          value: Boolean(o.isResponseAnswerText ?? o.responseText ?? false),
+        },
+        {
+          key: 'systemPrompt',
+          label: '系统提示词',
+          valueType: 'string',
+          selectedType: 'textarea',
+          renderTypeList: ['agentGenerated', 'textarea', 'reference'],
+          value: o.systemPrompt ?? o.prompt ?? '',
+        },
+        {
+          key: 'history',
+          label: '历史记录',
+          valueType: 'number',
+          selectedType: 'numberInput',
+          renderTypeList: ['agentGenerated', 'numberInput'],
+          value: Number(o.history ?? 6),
+        },
         refInput('userChatInput', '用户问题', 'string', o.userChatInput ?? o.question ?? ['n_start', 'userChatInput']),
-        { key: 'isResponseAnswerText', label: '返回AI内容', valueType: 'boolean', renderTypeList: ['hidden'], value: o.isResponseAnswerText ?? false },
       ],
-      [{ key: 'answerText', label: 'AI 回复', valueType: 'string', type: 'static' }],
+      [
+        { id: 'answerText', key: 'answerText', label: 'AI 回复内容', valueType: 'string', type: 'static' },
+        { id: 'system_error_text', key: 'system_error_text', label: '错误信息', valueType: 'string', type: 'error' },
+      ],
+      {
+        avatar: 'core/workflow/template/toolCall',
+        showStatus: true,
+        version: '4.9.2',
+        catchError: Boolean(o.catchError ?? false),
+      },
     ),
 });
 
-for (const [type, flowNodeType, label, desc] of [
-  ['pluginModule', 'pluginModule', '插件调用', '调用已发布的工作流插件（需 appId）'],
-  ['appModule', 'appModule', '应用调用', '调用团队内其他应用（需 appId）'],
-  ['tool', 'tool', '系统工具', '调用单个内置/团队工具（需 appId）'],
-  ['toolSet', 'toolSet', '工具集', '挂载整组工具集（需 appId）'],
+/** 构造工具参数输入项：未传 value 时默认 agentGenerated（挂在 tools 下由 AI 生成）；传了 value/ref 时自动走 reference/input */
+function buildToolParamInput(p: Record<string, unknown>): FlowNodeIO {
+  const key = String(p.key);
+  const label = String(p.label || p.toolDescription || p.desc || key);
+  const desc = String(p.toolDescription || p.desc || p.label || key);
+  const valueType = String(p.valueType || 'string');
+  const required = p.required !== false;
+
+  if (p.value !== undefined && p.mode !== 'agentGenerated') {
+    const norm = normalizeRef(p.value);
+    const isRef = Array.isArray(norm) && norm.length === 2;
+    return {
+      key,
+      label,
+      valueType,
+      required,
+      selectedType: isRef ? 'reference' : 'input',
+      renderTypeList: ['agentGenerated', 'input', 'reference'],
+      value: norm,
+      toolDescription: desc,
+      defaultToAgentGenerated: true,
+      canEdit: false,
+    };
+  }
+
+  return {
+    key,
+    label,
+    valueType,
+    required,
+    selectedType: 'agentGenerated',
+    renderTypeList: ['agentGenerated', 'input', 'reference'],
+    value: '',
+    toolDescription: desc,
+    defaultToAgentGenerated: true,
+    canEdit: false,
+  };
+}
+
+defineNode({
+  type: 'pluginModule',
+  flowNodeType: 'pluginModule',
+  category: 'tool',
+  summary: '挂载已发布的工具工作流（plugin 应用）；配合 ["<toolsId>","<id>","selectedTools"] 边挂在 toolCall 下',
+  requiredFields: ['appId'],
+  optionalFields: {
+    params: 'Array<{key,valueType?,required?,label?,desc?,toolDescription?,value?}>',
+    outputs: 'Array<{key,valueType?,label?}>（默认 result + system_error_text）',
+    intro: 'string（工具功能说明，AI 据此决定是否调用）',
+    version: 'string（默认空串表示最新已发布版本）',
+  },
+  refFields: [],
+  outputs: ['result', '<pluginOutput.key>', 'system_error_text'],
+  example: {
+    id: 'n_tool_search',
+    type: 'pluginModule',
+    name: 'kb_search',
+    intro: '检索知识库返回相关片段',
+    appId: '<pluginAppId>',
+    params: [{ key: 'query', valueType: 'string', required: true, desc: '检索问题' }],
+    outputs: [{ key: 'result', valueType: 'string', label: '结果' }],
+  },
+  build: (id, o) => {
+    const appId = String(o.appId ?? o.pluginId ?? '').trim();
+    if (!appId) throw cliError('bad_usage', { message: 'pluginModule 需要 appId（工具工作流的 appId）' });
+    const params = Array.isArray(o.params) ? (o.params as Array<Record<string, unknown>>) : [];
+    const customOutputs = Array.isArray(o.outputs) ? (o.outputs as Array<Record<string, unknown>>) : null;
+    const outputs: FlowNodeIO[] = customOutputs?.length
+      ? customOutputs.map((out) => ({
+          id: String(out.id || out.key),
+          key: String(out.key),
+          label: String(out.label || out.key),
+          valueType: String(out.valueType || 'string'),
+          type: String(out.type || 'static'),
+        }))
+      : [{ id: 'result', key: 'result', label: '结果', valueType: 'string', type: 'static' }];
+    if (!outputs.some((x) => x.key === 'system_error_text')) {
+      outputs.push({ id: 'system_error_text', key: 'system_error_text', label: '错误', valueType: 'string', type: 'error' });
+    }
+    const avatar = String(o.avatar || 'core/app/type/workflowFill');
+    const name = String(o.name || '插件调用');
+    return baseNode(
+      id,
+      'pluginModule',
+      '插件调用',
+      o,
+      [
+        {
+          key: 'system_forbid_stream',
+          label: '',
+          valueType: 'boolean',
+          selectedType: 'hidden',
+          renderTypeList: ['hidden', 'switch'],
+          value: o.forbidStream !== false,
+          canAgentGenerated: false,
+        },
+        ...params.map(buildToolParamInput),
+      ],
+      outputs,
+      {
+        avatar,
+        showStatus: true,
+        version: String(o.version ?? ''),
+        isLatestVersion: !o.version,
+        catchError: Boolean(o.catchError ?? false),
+        pluginId: appId,
+        currentCost: 0,
+        hasTokenFee: false,
+        pluginData: { name, avatar },
+      },
+    );
+  },
+});
+
+for (const [type, flowNodeType, label, desc, defaultAvatar] of [
+  ['appModule', 'appModule', '应用调用', '调用团队内其他应用（需 appId）', 'core/app/type/workflowFill'],
+  ['tool', 'tool', '系统工具', '调用单个内置/团队工具（需 appId）', 'core/workflow/template/tool'],
+  ['toolSet', 'toolSet', '工具集', '挂载整组工具集（需 appId）', 'core/workflow/template/toolSet'],
 ] as const) {
   defineNode({
     type,
@@ -666,28 +897,42 @@ for (const [type, flowNodeType, label, desc] of [
     category: 'tool',
     summary: desc,
     requiredFields: ['appId'],
-    optionalFields: { params: 'Array<{key,valueType?,toolDescription?}>' },
+    optionalFields: {
+      params: 'Array<{key,valueType?,required?,toolDescription?,value?}>',
+      outputs: 'Array<{key,valueType?,label?}>',
+      version: 'string',
+    },
     refFields: [],
     outputs: ['<pluginOutput.key>'],
     example: { id: `n_${type}`, type, appId: '<appId>' },
     build: (id, o) => {
-      if (!o.appId) throw cliError('bad_usage', { message: `${type} 需要 appId` });
+      const appId = String(o.appId ?? o.pluginId ?? '').trim();
+      if (!appId) throw cliError('bad_usage', { message: `${type} 需要 appId` });
       const params = Array.isArray(o.params) ? (o.params as Array<Record<string, unknown>>) : [];
+      const customOutputs = Array.isArray(o.outputs) ? (o.outputs as Array<Record<string, unknown>>) : [];
+      const outputs: FlowNodeIO[] = customOutputs.map((out) => ({
+        id: String(out.id || out.key),
+        key: String(out.key),
+        label: String(out.label || out.key),
+        valueType: String(out.valueType || 'string'),
+        type: String(out.type || 'static'),
+      }));
       return baseNode(
         id,
         flowNodeType,
         label,
         o,
-        params.map((p) => ({
-          key: String(p.key),
-          label: String(p.label || p.key),
-          valueType: String(p.valueType || 'string'),
-          selectedType: 'agentGenerated',
-          defaultToAgentGenerated: true,
-          toolDescription: String(p.toolDescription || p.desc || p.key),
-        })),
-        [],
-        { pluginId: o.appId },
+        params.map(buildToolParamInput),
+        outputs,
+        {
+          avatar: String(o.avatar || defaultAvatar),
+          version: String(o.version ?? ''),
+          isLatestVersion: !o.version,
+          pluginId: appId,
+          isTool: true,
+          showStatus: false,
+          catchError: Boolean(o.catchError ?? false),
+        },
       );
     },
   });
@@ -697,29 +942,40 @@ defineNode({
   type: 'toolParams',
   flowNodeType: 'toolParams',
   category: 'tool',
-  summary: '工具参数提取节点（连在 tools --selectedTools--> toolParams，自动补齐 outputs）',
+  summary: '工具参数提取节点（连在 tools --selectedTools--> toolParams，自动补齐 static outputs）',
   requiredFields: [],
-  optionalFields: { params: 'Array<{key,valueType?,desc?}>' },
+  optionalFields: { params: 'Array<{key,valueType?,required?,label?,desc?,toolDescription?}>' },
   refFields: [],
   outputs: ['<param.key>'],
-  example: { id: 'n_tp', type: 'toolParams', params: [{ key: 'city', valueType: 'string', desc: '城市名' }] },
+  example: {
+    id: 'n_tp',
+    type: 'toolParams',
+    params: [{ key: 'city', valueType: 'string', required: true, desc: '城市名' }],
+  },
   build: (id, o) => {
     const params = Array.isArray(o.params) ? (o.params as Array<Record<string, unknown>>) : [];
     const inputs: FlowNodeIO[] = params.map((p) => ({
       key: String(p.key),
       label: String(p.label || p.key),
       valueType: String(p.valueType || 'string'),
-      toolDescription: String(p.desc || p.key),
+      required: p.required !== false,
       selectedType: 'agentGenerated',
+      renderTypeList: ['agentGenerated', 'reference'],
+      description: String(p.desc || p.description || p.toolDescription || p.key),
+      toolDescription: String(p.toolDescription || p.desc || p.description || p.label || p.key),
+      defaultToAgentGenerated: true,
+      canEdit: true,
     }));
     const outputs: FlowNodeIO[] = params.map((p) => ({
       id: String(p.key),
       key: String(p.key),
       label: String(p.label || p.key),
       valueType: String(p.valueType || 'string'),
-      type: 'dynamic',
+      type: 'static',
     }));
-    return baseNode(id, 'toolParams', '工具参数', o, inputs, outputs);
+    return baseNode(id, 'toolParams', '自定义工具变量', o, inputs, outputs, {
+      avatar: 'core/workflow/template/toolParams',
+    });
   },
 });
 
@@ -733,7 +989,13 @@ defineNode({
   refFields: [],
   outputs: [],
   example: { id: 'n_stop', type: 'stopTool' },
-  build: (id, o) => baseNode(id, 'stopTool', '工具调用终止', o, [], []),
+  build: (id, o) =>
+    baseNode(id, 'stopTool', '工具调用终止', o, [], [], {
+      avatar: 'core/workflow/template/stopTool',
+      showSourceHandle: false,
+      showTargetHandle: true,
+      showStatus: false,
+    }),
 });
 
 // ---------- 7. 交互节点 ----------

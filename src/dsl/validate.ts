@@ -149,6 +149,73 @@ export function validateWorkflow(
         n.inputs.push({ key: 'loopStartIndex', label: '', valueType: 'number', selectedType: 'hidden', renderTypeList: ['hidden'] });
         autoFixed.push({ where: `${n.nodeId}.inputs`, from: null, to: 'loopStartIndex', reason: '补齐循环起点必需隐藏输入 loopStartIndex（否则运行时序号为 undefined）' });
       }
+    } else if (n.flowNodeType === 'pluginInput') {
+      // 工具工作流入口契约（4.18）：入参必须同时存在于 inputs 与 outputs，缺失一侧时自动双向补齐
+      n.inputs = n.inputs ?? [];
+      n.outputs = n.outputs ?? [];
+      const inMap = new Map(n.inputs.map((i) => [i.key, i]));
+      const outKeySet = new Set(n.outputs.map((o) => o.key));
+      for (const o of n.outputs) {
+        if (!o.key || inMap.has(o.key)) continue;
+        n.inputs.push({
+          key: String(o.key),
+          label: String(o.label || o.key),
+          valueType: String(o.valueType || 'string'),
+          required: o.required !== false,
+          selectedType: 'input',
+          renderTypeList: ['input'],
+          ...(typeof o.description === 'string' && o.description ? { description: o.description } : {}),
+        });
+        inMap.set(o.key, n.inputs[n.inputs.length - 1]!);
+        autoFixed.push({
+          where: `${n.nodeId}.inputs[${o.key}]`,
+          from: null,
+          to: String(o.key),
+          reason: '4.18 pluginInput 入参需同时声明在 inputs 与 outputs，已自动补齐 inputs 侧定义',
+        });
+      }
+      for (const i of n.inputs) {
+        if (!i.key || outKeySet.has(i.key)) continue;
+        n.outputs.push({
+          id: String(i.key),
+          key: String(i.key),
+          type: 'static',
+          valueType: String(i.valueType || 'string'),
+          label: String(i.label || i.key),
+        });
+        outKeySet.add(i.key);
+        autoFixed.push({
+          where: `${n.nodeId}.outputs[${i.key}]`,
+          from: null,
+          to: String(i.key),
+          reason: '4.18 pluginInput 入参需同时声明在 inputs 与 outputs，已自动补齐 outputs 侧供下游引用',
+        });
+      }
+    } else if (
+      n.flowNodeType === 'pluginModule' ||
+      n.flowNodeType === 'tool' ||
+      n.flowNodeType === 'toolSet' ||
+      n.flowNodeType === 'appModule'
+    ) {
+      const rec = n as Record<string, unknown>;
+      if (!rec.pluginId && typeof rec.appId === 'string' && rec.appId.trim()) {
+        rec.pluginId = rec.appId.trim();
+        autoFixed.push({
+          where: `${n.nodeId}.pluginId`,
+          from: 'appId',
+          to: rec.pluginId,
+          reason: `${n.flowNodeType} 节点的目标 ID 字段名应为 pluginId，已从 appId 自动规范化`,
+        });
+      }
+      if (!rec.pluginId || typeof rec.pluginId !== 'string' || !rec.pluginId.trim()) {
+        issues.push({
+          code: 'plugin_id_missing',
+          severity: 'error',
+          where: n.nodeId,
+          message: `${n.flowNodeType} 节点缺少 pluginId（目标工具工作流/应用 appId）`,
+          fix: '设置 appId（简写 DSL）或 pluginId（原生 JSON）为目标插件的 24 位 appId',
+        });
+      }
     } else if (n.flowNodeType === 'parallelRun') {
       for (const inp of n.inputs ?? []) {
         if (inp.key === 'parallelRunMaxRetry') {
@@ -645,7 +712,29 @@ export function validateWorkflow(
     }
   }
 
-  // 8. 连线端点、handle 与同作用域合法性（A31：强拦截容器↔子节点跨作用域边）
+  // 8. 连线端点、handle、工具挂载边（selectedTools）与同作用域合法性（A31）
+  const TOOL_HOST_TYPES = new Set(['tools', 'agent']);
+  const DEDICATED_TOOL_MOUNT_TYPES = new Set([
+    'pluginModule',
+    'toolParams',
+    'tool',
+    'toolSet',
+    'httpToolSet',
+    'mcpToolSet',
+    'stopTool',
+  ]);
+  const NON_TOOL_TARGET_TYPES = new Set([
+    'workflowStart',
+    'pluginInput',
+    'pluginOutput',
+    'globalVariable',
+    'userGuide',
+    'comment',
+    'loopStart',
+    'loopEnd',
+    'loopRunStart',
+    'loopRunBreak',
+  ]);
   for (const e of edges) {
     const src = nodeMap.get(e.source);
     const tgt = nodeMap.get(e.target);
@@ -657,6 +746,47 @@ export function validateWorkflow(
     }
     if (!e.sourceHandle || !e.targetHandle) {
       issues.push({ code: 'edge_handle_missing', severity: 'error', where: `${e.source}->${e.target}`, message: '连线缺少 sourceHandle 或 targetHandle' });
+    }
+    const isSelSrc = e.sourceHandle === 'selectedTools';
+    const isSelTgt = e.targetHandle === 'selectedTools';
+    const hasPrefixedSel =
+      (typeof e.sourceHandle === 'string' && e.sourceHandle !== 'selectedTools' && e.sourceHandle.endsWith('-selectedTools')) ||
+      (typeof e.targetHandle === 'string' && e.targetHandle !== 'selectedTools' && e.targetHandle.endsWith('-selectedTools'));
+    if (hasPrefixedSel || isSelSrc !== isSelTgt) {
+      issues.push({
+        code: 'tool_edge_invalid_handle',
+        severity: 'error',
+        where: `${e.source}->${e.target}`,
+        message: `工具挂载边 handle 错误（sourceHandle="${e.sourceHandle}", targetHandle="${e.targetHandle}"），必须两端均为精确字面量 "selectedTools"`,
+        fix: `改为 {"source":"${e.source}","target":"${e.target}","sourceHandle":"selectedTools","targetHandle":"selectedTools"}（或简写 ["${e.source}","${e.target}","selectedTools"]）`,
+      });
+    } else if (isSelSrc && isSelTgt && src && tgt) {
+      if (!TOOL_HOST_TYPES.has(src.flowNodeType)) {
+        issues.push({
+          code: 'tool_edge_invalid_source',
+          severity: 'error',
+          where: `${e.source}->${e.target}`,
+          message: `selectedTools 边起点 "${e.source}"（${src.flowNodeType}）不是工具调用节点（仅 tools / agent 支持挂载工具）`,
+          fix: '将 selectedTools 边起点改为 toolCall（tools）或 agent 节点',
+        });
+      }
+      if (NON_TOOL_TARGET_TYPES.has(tgt.flowNodeType)) {
+        issues.push({
+          code: 'tool_edge_invalid_target',
+          severity: 'error',
+          where: `${e.source}->${e.target}`,
+          message: `selectedTools 边终点 "${e.target}"（${tgt.flowNodeType}）不能作为工具被挂载`,
+          fix: '将目标改为 pluginModule / toolParams / tool / toolSet / stopTool 或功能节点',
+        });
+      }
+    } else if (!isSelSrc && !isSelTgt && src && tgt && src.flowNodeType === 'tools' && DEDICATED_TOOL_MOUNT_TYPES.has(tgt.flowNodeType)) {
+      issues.push({
+        code: 'tool_edge_wrong_handle',
+        severity: 'error',
+        where: `${e.source}->${e.target}`,
+        message: `工具调用节点 "${e.source}" 挂载工具节点 "${e.target}"（${tgt.flowNodeType}）误用了普通流程边，必须使用 selectedTools 边`,
+        fix: `简写 DSL 改为 ["${e.source}","${e.target}","selectedTools"]，原生边将 sourceHandle 和 targetHandle 均设为 "selectedTools"`,
+      });
     }
     if (src && tgt) {
       const srcParent = String((src as Record<string, unknown>).parentNodeId ?? '');
@@ -744,6 +874,8 @@ export function stripUiNoise(nodes: FlowNode[]): Array<Record<string, unknown>> 
     nodeId: n.nodeId,
     name: n.name,
     flowNodeType: n.flowNodeType,
+    ...((n as Record<string, unknown>).pluginId ? { pluginId: (n as Record<string, unknown>).pluginId } : {}),
+    ...((n as Record<string, unknown>).parentNodeId ? { parentNodeId: (n as Record<string, unknown>).parentNodeId } : {}),
     inputs: (n.inputs ?? []).map((i) => ({
       key: i.key,
       valueType: i.valueType,

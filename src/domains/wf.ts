@@ -24,6 +24,8 @@ import { executeAppOnce, parseJsonVars } from './run.ts';
 
 interface LoadedWf {
   name?: string;
+  intro?: string;
+  appType?: 'advanced' | 'plugin';
   appId?: string;
   nodes: FlowNode[];
   edges: FlowEdge[];
@@ -34,6 +36,7 @@ interface LoadedWf {
 interface AppDetailResp {
   _id?: string;
   name?: string;
+  intro?: string;
   type?: string;
   version?: string;
   nodes?: FlowNode[];
@@ -46,11 +49,25 @@ function nodesOfDetail(detail?: AppDetailResp | null): FlowNode[] {
   return detail?.nodes ?? detail?.modules ?? [];
 }
 
+/** 推断工作流应用类型：显式 --type > DSL 顶层 type > 含 pluginInput 自动识别为 plugin > 默认 advanced */
+export function inferAppType(
+  loaded: Pick<LoadedWf, 'appType' | 'nodes'>,
+  explicitType?: 'advanced' | 'plugin',
+): 'advanced' | 'plugin' {
+  if (explicitType) return explicitType;
+  if (loaded.appType === 'plugin') return 'plugin';
+  if (loaded.nodes.some((n) => n.flowNodeType === 'pluginInput')) return 'plugin';
+  return 'advanced';
+}
+
 function loadWorkflowFile(file: string): LoadedWf {
   const raw = readJsonOrStdin<Record<string, unknown>>(file);
   const built = buildFromDsl(raw as any);
+  const rawType = raw.type === 'plugin' || raw.type === 'advanced' ? raw.type : undefined;
   return {
     name: typeof raw.name === 'string' ? raw.name : undefined,
+    intro: typeof raw.intro === 'string' ? raw.intro : undefined,
+    appType: rawType,
     appId: typeof raw.appId === 'string' ? raw.appId : undefined,
     nodes: built.nodes,
     edges: built.edges,
@@ -164,11 +181,12 @@ export function registerWfDomain(): void {
   const wfCheck = defineCommand({
     name: 'wf check',
     domain: 'wf',
-    summary: 'Stage 2 [只读触网]：校验本实例真实 modelId 存在性（绝不写库）',
+    summary: 'Stage 2 [只读触网]：校验本实例真实 modelId 存在性与 pluginModule 工具工作流契约（绝不写库）',
     positionals: [{ name: 'file', required: true, desc: '工作流 JSON 文件路径（传 - 读 stdin）' }],
     flags: z.object({
       'refresh-model': z.boolean().default(false).describe('忽略缓存实时重扫团队 modelId'),
       'no-model-check': z.boolean().default(false).describe('跳过 modelId 存在性校验'),
+      'no-tool-check': z.boolean().default(false).describe('跳过 pluginModule 挂载工具工作流的在线入参契约校验'),
     }),
     examples: ['fastgpt wf check wf.json'],
     async run({ args, flags, global, pipelineState }) {
@@ -208,7 +226,81 @@ export function registerWfDomain(): void {
         }
       }
 
-      return { ok: true, checkedNodes: loaded.nodes.length, modelsVerified: true };
+      // 在线校验 pluginModule 挂载的团队工具工作流（存在性 + 类型 + 必填入参未漏声明）
+      let toolsChecked = 0;
+      if (!flags['no-tool-check']) {
+        const toolProblems: Array<Record<string, unknown>> = [];
+        const pluginDetailCache = new Map<string, AppDetailResp>();
+        for (const n of loaded.nodes) {
+          if (n.flowNodeType !== 'pluginModule') continue;
+          const pluginId = String((n as Record<string, unknown>).pluginId ?? '').trim();
+          if (!pluginId || !MODEL_ID_RE.test(pluginId)) continue;
+          toolsChecked++;
+          let detail = pluginDetailCache.get(pluginId);
+          if (!detail) {
+            try {
+              detail = await client.get<AppDetailResp>(`/api/core/app/detail?appId=${encodeURIComponent(pluginId)}`);
+              pluginDetailCache.set(pluginId, detail);
+            } catch (e) {
+              toolProblems.push({
+                nodeId: n.nodeId,
+                pluginId,
+                code: 'plugin_not_found',
+                message: `挂载的工具工作流 ${pluginId} 不存在或无权访问（${e instanceof Error ? e.message : String(e)}）`,
+              });
+              continue;
+            }
+          }
+          if (detail.type && detail.type !== 'plugin') {
+            toolProblems.push({
+              nodeId: n.nodeId,
+              pluginId,
+              code: 'plugin_wrong_type',
+              actualType: detail.type,
+              message: `节点 ${n.nodeId} 挂载的 ${pluginId}（${detail.name ?? ''}）类型为 "${detail.type}"，而非工具工作流 "plugin"`,
+              fix: '工具工作流需用 fastgpt wf push <file> --type plugin 创建（或改用 appModule 挂载普通应用）',
+            });
+            continue;
+          }
+          const pluginNodes = nodesOfDetail(detail);
+          const pluginIn = pluginNodes.find((pn) => pn.flowNodeType === 'pluginInput');
+          if (!pluginIn) continue;
+          // 优先从 pluginInput.inputs 拿必填参数定义，兜底读 outputs
+          const declaredToolParams = (pluginIn.inputs?.length ? pluginIn.inputs : pluginIn.outputs ?? []).filter(
+            (p) => p.key && p.required !== false,
+          );
+          const mountedKeys = new Set(
+            (n.inputs ?? []).filter((i) => i.key && i.key !== 'system_forbid_stream').map((i) => i.key),
+          );
+          const missingParams = declaredToolParams.filter((p) => !mountedKeys.has(p.key));
+          if (missingParams.length > 0) {
+            toolProblems.push({
+              nodeId: n.nodeId,
+              pluginId,
+              pluginName: detail.name,
+              code: 'plugin_missing_required_params',
+              missingParams: missingParams.map((p) => p.key),
+              message: `pluginModule "${n.nodeId}" 漏声明了工具工作流「${detail.name ?? pluginId}」的必填入参：${missingParams.map((p) => p.key).join(', ')}（运行时 AI 传参会为空）`,
+              suggestedParams: missingParams.map((p) => ({
+                key: p.key,
+                valueType: p.valueType || 'string',
+                required: true,
+                desc: p.label || p.description || p.key,
+              })),
+            });
+          }
+        }
+        if (toolProblems.length > 0) {
+          throw cliError('workflow_validate_failed', {
+            message: `发现 ${toolProblems.length} 处 pluginModule 工具契约错误`,
+            hint: '按 details.toolProblems 补齐 params 或检查工具工作流 appId（运行 fastgpt wf ls --type plugin 查看可用工具）',
+            nextCommand: 'fastgpt wf ls --type plugin',
+            details: { toolProblems },
+          });
+        }
+      }
+
+      return { ok: true, checkedNodes: loaded.nodes.length, modelsVerified: !flags['no-model-check'], toolsChecked };
     },
   });
 
@@ -225,6 +317,8 @@ export function registerWfDomain(): void {
       message: z.string().optional().describe('版本说明（短参 -m，默认自动生成中文摘要）'),
       draft: z.boolean().default(false).describe('仅保存草稿，不发布正式版本'),
       name: z.string().optional().describe('新建应用名称，或更新已有应用时同步改名'),
+      type: z.enum(['advanced', 'plugin']).optional().describe('新建应用类型（含 pluginInput 时默认自动设为 plugin 工具工作流）'),
+      intro: z.string().optional().describe('应用/工具工作流功能简介（工具工作流的 intro 会被 AI 用于决定是否调用）'),
       cron: z.string().optional().describe('A24/R2：配置定时执行 cron 表达式（如 "0 */5 * * *"）'),
       'cron-tz': z.string().optional().describe('定时执行时区（默认 Asia/Shanghai）'),
       'cron-prompt': z.string().optional().describe('定时执行默认触发提问（默认空串）'),
@@ -292,6 +386,9 @@ export function registerWfDomain(): void {
         }
       }
 
+      let resolvedAppType: 'advanced' | 'plugin' = inferAppType(loaded, flags.type);
+      const resolvedIntro = flags.intro ?? loaded.intro;
+
       if (!appId) {
         // 新建应用前先合并并校验定时配置（防止未配 cronString 却只传 --cron-prompt 时建出空壳应用）
         const applied = applyScheduleFlags(mergedChatConfig, cronOpts);
@@ -300,13 +397,15 @@ export function registerWfDomain(): void {
 
         const appName = flags.shadow
           ? `cli-shadow-${Date.now().toString(36)}`
-          : flags.name || loaded.name || `workflow-${Date.now().toString(36)}`;
+          : flags.name || loaded.name || `${resolvedAppType === 'plugin' ? 'tool' : 'workflow'}-${Date.now().toString(36)}`;
         // app/create 为非幂等接口，保持 retries=0 避免 ECONNRESET 重试产生重复应用
         appId = await client.post<string>(
           '/api/core/app/create',
           {
             name: appName,
-            type: 'advanced',
+            type: resolvedAppType,
+            ...(resolvedIntro ? { intro: resolvedIntro } : {}),
+            ...(resolvedAppType === 'plugin' ? { avatar: 'core/app/type/workflowFill' } : {}),
             modules: loaded.nodes,
             edges: loaded.edges,
             chatConfig: mergedChatConfig,
@@ -320,6 +419,9 @@ export function registerWfDomain(): void {
         try {
           const detail = await client.get<AppDetailResp>(`/api/core/app/detail?appId=${encodeURIComponent(appId)}`);
           prevWf = { nodes: nodesOfDetail(detail), edges: detail?.edges ?? [] };
+          if (detail?.type === 'plugin' || detail?.type === 'advanced') {
+            resolvedAppType = detail.type;
+          }
           // 防止更新已有应用时因简写 DSL 未写 chatConfig 而静默抹除线上定时任务/全局变量/开场白
           if (detail?.chatConfig && typeof detail.chatConfig === 'object') {
             mergedChatConfig = loaded.hasChatConfig
@@ -334,9 +436,14 @@ export function registerWfDomain(): void {
         mergedChatConfig = applied.chatConfig;
         cronMutated = applied.mutated;
 
-        // 更新已有应用时若显式传了 --name，同步改名
-        if (flags.name) {
-          await client.put(`/api/core/app/update?appId=${encodeURIComponent(appId)}`, { name: flags.name }).catch(() => {});
+        // 更新已有应用时若显式传了 --name 或 --intro，同步更新应用元信息
+        if (flags.name || flags.intro !== undefined) {
+          await client
+            .put(`/api/core/app/update?appId=${encodeURIComponent(appId)}`, {
+              ...(flags.name ? { name: flags.name } : {}),
+              ...(flags.intro !== undefined ? { intro: flags.intro } : {}),
+            })
+            .catch(() => {});
         }
       }
 
@@ -377,12 +484,14 @@ export function registerWfDomain(): void {
 
       if (pipelineState) {
         pipelineState.appId = appId;
+        pipelineState.appType = resolvedAppType;
         pipelineState.loaded = finalLoaded;
       }
 
       return {
         ok: true,
         appId,
+        appType: resolvedAppType,
         published: !flags.draft,
         versionName,
         nodes: finalLoaded.nodes.length,
@@ -391,7 +500,10 @@ export function registerWfDomain(): void {
         ...(mergedChatConfig.scheduledTriggerConfig
           ? { scheduledTriggerConfig: mergedChatConfig.scheduledTriggerConfig }
           : {}),
-        next: `fastgpt wf test ${appId} -q "测试问题"`,
+        next:
+          resolvedAppType === 'plugin'
+            ? `fastgpt wf test ${appId} --vars '{"query":"测试"}'`
+            : `fastgpt wf test ${appId} -q "测试问题"`,
       };
     },
   });
@@ -458,6 +570,8 @@ export function registerWfDomain(): void {
         files: flags.file,
         localFiles: flags['file-local'],
         detail: flags.verbose,
+        // 开启 expectPlugin：单次测试自动向服务端请求 detail 以便解析工具工作流 pluginOutput 且零额外请求拿到报错节点
+        expectPlugin: true,
         timeoutSec: flags.timeout,
       });
       if (!res.ok) {
@@ -467,8 +581,13 @@ export function registerWfDomain(): void {
         const nodeErrHint = res.failedNodes?.length
           ? `（节点报错：${res.failedNodes[0]!.name}: ${res.failedNodes[0]!.error}）`
           : '';
+        const baseMsg = res.emptyAnswer
+          ? `工作流返回空回答${nodeErrHint}`
+          : res.unresolvedVars.length > 0
+            ? `发现未替换变量：${res.unresolvedVars.join(', ')}`
+            : `工作流执行节点报错${nodeErrHint}`;
         throw cliError('workflow_validate_failed', {
-          message: (res.emptyAnswer ? `工作流返回空回答${nodeErrHint}` : `发现未替换变量：${res.unresolvedVars.join(', ')}`) + uiHint,
+          message: baseMsg + uiHint,
           hint: res.hint,
           details: {
             appId,
@@ -490,6 +609,7 @@ export function registerWfDomain(): void {
         elapsedMs: res.elapsedMs,
         unresolvedVars: 0,
         answerPreview: res.answer.slice(0, 200),
+        ...(res.pluginOutput ? { pluginOutput: res.pluginOutput } : {}),
         ...(res.failedNodes?.length ? { failedNodes: res.failedNodes } : {}),
         ...(res.logCheck ? { logCheck: res.logCheck } : {}),
         ...(res.uiCheck ? { uiCheck: res.uiCheck } : {}),
@@ -670,39 +790,64 @@ export function registerWfDomain(): void {
   });
 
   // ===== 工作流/应用资源管理 =====
+  const ALL_LIST_APP_TYPES = ['simple', 'advanced', 'plugin', 'toolSet', 'httpToolSet', 'mcpToolSet', 'folder'] as const;
+
   defineCommand({
     name: 'wf ls',
     domain: 'wf',
-    summary: '列出应用与工作流（支持 --all 跨目录递归与 --search 关键词筛选）',
+    summary: '列出应用与工具工作流（支持 --type plugin / --all 跨目录递归与 --search 关键词筛选）',
     flags: z.object({
       all: z.boolean().default(false).describe('递归扫描所有文件夹内的应用'),
       search: z.string().optional().describe('名称子串搜索'),
-      type: z.enum(['simple', 'advanced', 'plugin', 'toolSet', 'folder']).optional().describe('按类型过滤'),
+      type: z.enum(ALL_LIST_APP_TYPES).optional().describe('按类型过滤（工具工作流用 plugin）'),
       limit: z.number().default(50).describe('最大返回条数'),
     }),
-    examples: ['fastgpt wf ls', 'fastgpt wf ls --all --search 合同'],
+    examples: ['fastgpt wf ls', 'fastgpt wf ls --type plugin', 'fastgpt wf ls --all --search 合同'],
     async run({ flags, global }) {
       const acc = resolveAccount(global.account);
       const client = new FastGPTClient(acc.home);
-      type AppRow = { _id: string; name: string; type: string; parentId?: string | null };
+      type AppRow = { _id: string; name: string; type: string; intro?: string; parentId?: string | null };
+      const queryTypes: string[] = flags.type
+        ? flags.all && flags.type !== 'folder'
+          ? ['folder', flags.type]
+          : [flags.type]
+        : [...ALL_LIST_APP_TYPES];
       const fetchLevel = async (parentId: string | null, searchKey?: string): Promise<AppRow[]> => {
-        const raw = await client.post<AppRow[] | { list?: AppRow[] }>('/api/core/app/listV2', {
-          parentId,
-          ...(searchKey ? { searchKey } : {}),
-        });
-        return Array.isArray(raw) ? raw : raw?.list ?? [];
+        const allRows: AppRow[] = [];
+        const pageSize = 100;
+        for (let offset = 0; offset < 1000; offset += pageSize) {
+          const raw = await client.post<AppRow[] | { list?: AppRow[]; total?: number }>('/api/core/app/listV2', {
+            parentId,
+            type: queryTypes,
+            pageSize,
+            offset,
+            ...(searchKey ? { searchKey } : {}),
+          });
+          const batch = Array.isArray(raw) ? raw : raw?.list ?? [];
+          allRows.push(...batch);
+          if (batch.length < pageSize) break;
+          if (!Array.isArray(raw) && typeof raw?.total === 'number' && allRows.length >= raw.total) break;
+        }
+        return allRows;
       };
 
-      const collected: Array<{ id: string; name: string; type: string; parentId: string | null; path: string }> = [];
+      const collected: Array<{ id: string; name: string; type: string; intro?: string; parentId: string | null; path: string }> = [];
 
       if (!flags.all) {
         const list = await fetchLevel(null, flags.search);
         for (const a of list) {
           if (flags.type && a.type !== flags.type) continue;
-          collected.push({ id: a._id, name: a.name, type: a.type, parentId: a.parentId ?? null, path: a.name });
+          collected.push({
+            id: a._id,
+            name: a.name,
+            type: a.type,
+            ...(a.intro ? { intro: a.intro } : {}),
+            parentId: a.parentId ?? null,
+            path: a.name,
+          });
         }
       } else {
-        // 关键修复 N2：BFS 真正递归扫描所有 folder 内的应用（含路径）
+        // 关键修复 N2：BFS 真正递归扫描所有 folder 内的应用（含路径与 plugin）
         const queue: Array<{ parentId: string | null; prefix: string }> = [{ parentId: null, prefix: '' }];
         const visited = new Set<string>();
         while (queue.length > 0) {
@@ -717,7 +862,14 @@ export function registerWfDomain(): void {
             }
             if (flags.type && a.type !== flags.type) continue;
             if (flags.search && !fullPath.toLowerCase().includes(flags.search.toLowerCase())) continue;
-            collected.push({ id: a._id, name: a.name, type: a.type, parentId: a.parentId ?? null, path: fullPath });
+            collected.push({
+              id: a._id,
+              name: a.name,
+              type: a.type,
+              ...(a.intro ? { intro: a.intro } : {}),
+              parentId: a.parentId ?? null,
+              path: fullPath,
+            });
           }
         }
       }
@@ -755,6 +907,7 @@ export function registerWfDomain(): void {
         appId: detail?._id ?? appId,
         name: detail?.name,
         type: detail?.type,
+        ...(detail?.intro ? { intro: detail.intro } : {}),
         nodes: flags.raw ? nodes : stripUiNoise(nodes),
         edges: detail?.edges ?? [],
         chatConfig: detail?.chatConfig ?? {},

@@ -1,0 +1,38 @@
+{
+  "name": "示例工具-数字相乘",
+  "type": "plugin",
+  "intro": "计算两个数字的乘积并返回结果字符串",
+  "nodes": [
+    {
+      "id": "n_in",
+      "type": "pluginInput",
+      "params": [
+        { "key": "a", "valueType": "number", "required": true, "label": "第一个数字" },
+        { "key": "b", "valueType": "number", "required": true, "label": "第二个数字" }
+      ]
+    },
+    {
+      "id": "n_code",
+      "type": "code",
+      "name": "计算乘积",
+      "inputs": {
+        "a": "n_in:a",
+        "b": "n_in:b"
+      },
+      "outputs": [
+        { "key": "result", "valueType": "string", "label": "乘积结果" }
+      ],
+      "code": "async function main({ a, b }) { return { result: String(Number(a) * Number(b)) }; }"
+    },
+    {
+      "id": "n_out",
+      "type": "pluginOutput",
+      "from": "n_code:result",
+      "valueType": "string"
+    }
+  ],
+  "edges": [
+    ["n_in", "n_code"],
+    ["n_code", "n_out"]
+  ]
+}

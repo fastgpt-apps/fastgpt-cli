@@ -2,10 +2,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, test } from 'bun:test';
-import { diffWorkflow, validateCronConfig, validateWorkflow } from '../src/dsl/validate.ts';
-import { buildFromDsl, type FlowNode } from '../src/dsl/nodes.ts';
-import { applyScheduleFlags } from '../src/domains/wf.ts';
-import { classifyLogOutcome, collectFailedTraceNodes, executeAppOnce, extractAnswerText, parseJsonVars } from '../src/domains/run.ts';
+import { diffWorkflow, stripUiNoise, validateCronConfig, validateWorkflow } from '../src/dsl/validate.ts';
+import { buildFromDsl, edge, type FlowNode } from '../src/dsl/nodes.ts';
+import { applyScheduleFlags, inferAppType } from '../src/domains/wf.ts';
+import { classifyLogOutcome, collectFailedTraceNodes, executeAppOnce, extractAnswerText, extractPluginOutput, parseJsonVars } from '../src/domains/run.ts';
 import { coerceTagValue, parseTagPairs, resolveTagPayload, type DatasetTagMeta } from '../src/domains/kb.ts';
 import { appendJsonl, loadBatchTasks, loadCompletedIds, runConcurrentBatch } from '../src/infra/batch.ts';
 import { FastGPTClient, isTransientNetworkError } from '../src/infra/client.ts';
@@ -896,5 +896,215 @@ describe('本轮 Bug 修复与 R2 新功能回归测试 (A21–A28 / R2)', () =>
       server.stop(true);
       fs.rmSync(tmpHome, { recursive: true, force: true });
     }
+  });
+
+  test('工具工作流（plugin）：pluginInput 双写与自动补齐、inferAppType 推断、pluginOutput 运行解析', async () => {
+    // 1. pluginInput 构造器双写 inputs 与 outputs，inferAppType 自动识别为 plugin
+    const built = buildFromDsl({
+      nodes: [
+        {
+          id: 'n_in',
+          type: 'pluginInput',
+          params: [
+            { key: 'a', valueType: 'number', required: true, label: '数字 A' },
+            { key: 'b', valueType: 'number', required: false, label: '数字 B' },
+          ],
+        },
+        {
+          id: 'n_code',
+          type: 'code',
+          inputs: { a: 'n_in:a', b: 'n_in:b' },
+          outputs: [{ key: 'result', valueType: 'string' }],
+          code: 'async function main({ a, b }) { return { result: String(a + b) }; }',
+        },
+        { id: 'n_out', type: 'pluginOutput', from: 'n_code:result', valueType: 'string' },
+      ],
+      edges: [
+        ['n_in', 'n_code'],
+        ['n_code', 'n_out'],
+      ],
+    });
+    expect(inferAppType({ nodes: built.nodes })).toBe('plugin');
+    expect(inferAppType({ nodes: built.nodes }, 'advanced')).toBe('advanced');
+    const pin = built.nodes.find((n) => n.nodeId === 'n_in')!;
+    expect(pin.inputs.map((i) => i.key)).toEqual(['a', 'b']);
+    expect(pin.outputs.map((o) => o.key)).toEqual(['a', 'b']);
+    expect(pin.inputs[0]?.required).toBe(true);
+    expect(pin.inputs[1]?.required).toBe(false);
+
+    const v = validateWorkflow(built.nodes, built.edges);
+    expect(v.ok).toBe(true);
+
+    // 2. 手写原生 pluginInput 漏写 inputs 侧时自动双向补齐
+    const legacyPin: FlowNode = {
+      nodeId: 'n_in',
+      name: '输入',
+      flowNodeType: 'pluginInput',
+      position: { x: 0, y: 0 },
+      inputs: [],
+      outputs: [{ id: 'query', key: 'query', valueType: 'string', type: 'static', label: '检索词' }],
+    };
+    const vFix = validateWorkflow([legacyPin], []);
+    expect(vFix.ok).toBe(true);
+    expect(vFix.nodes[0]?.inputs.map((i) => i.key)).toEqual(['query']);
+    expect(vFix.autoFixed.some((f) => f.where === 'n_in.inputs[query]')).toBe(true);
+
+    // 3. extractPluginOutput 与 executeAppOnce(expectPlugin: true) 识别工具工作流返回值
+    expect(
+      extractPluginOutput([
+        { moduleType: 'pluginInput', nodeId: 'n_in' },
+        { moduleType: 'pluginOutput', nodeId: 'n_out', pluginOutput: { result: 'PROD=42' } },
+      ]),
+    ).toEqual({ result: 'PROD=42' });
+
+    let capturedDetailFlag = false;
+    const server = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === '/api/v1/chat/completions') {
+          const body = (await req.json()) as { detail?: boolean };
+          capturedDetailFlag = Boolean(body.detail);
+          return Response.json({
+            choices: [{ message: { content: '' } }],
+            responseData: [
+              { moduleType: 'pluginInput', nodeId: 'n_in' },
+              { moduleType: 'pluginOutput', nodeId: 'n_out', pluginOutput: { result: 'PROD=42' } },
+            ],
+          });
+        }
+        return Response.json({ code: 200, data: {} });
+      },
+    });
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'fgpt-plugin-run-'));
+    try {
+      const client = new FastGPTClient(tmpHome);
+      client.saveConfig({ base: `http://127.0.0.1:${server.port}` });
+      const res = await executeAppOnce({
+        client,
+        accountHome: tmpHome,
+        accountName: 'test',
+        appId: 'plugin1',
+        question: '',
+        variables: { a: 7, b: 6 },
+        key: 'fastgpt-test-key',
+        expectPlugin: true,
+        autoUiCheck: false,
+        autoLogCheck: false,
+      });
+      expect(capturedDetailFlag).toBe(true);
+      expect(res.ok).toBe(true);
+      expect(res.answer).toBe('PROD=42');
+      expect(res.pluginOutput).toEqual({ result: 'PROD=42' });
+      expect(res.responseData).toBeUndefined();
+    } finally {
+      server.stop(true);
+      fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
+
+  test('工具调用挂载（toolCall + pluginModule + toolParams + selectedTools）：4.18 契约对齐与错边拦截', () => {
+    // 1. edge('selectedTools') 输出精确无前缀 handle
+    expect(edge('n_tc', 'n_plug', 'selectedTools')).toEqual({
+      source: 'n_tc',
+      target: 'n_plug',
+      sourceHandle: 'selectedTools',
+      targetHandle: 'selectedTools',
+    });
+
+    // 2. 标准 toolCall + pluginModule + toolParams 组合零报错通过，且关键 4.18 字段齐全
+    const valid = buildFromDsl({
+      nodes: [
+        { id: 'n_start', type: 'start' },
+        { id: 'n_tc', type: 'toolCall', modelId: '6af1702ed213b52401c0515e', userChatInput: 'n_start:userChatInput' },
+        {
+          id: 'n_plug',
+          type: 'pluginModule',
+          name: 'calc_prod',
+          intro: '计算乘积',
+          appId: '6b07adf28256625d557850b5',
+          params: [{ key: 'a', valueType: 'number', required: true, desc: '数字 A' }],
+          outputs: [{ key: 'result', valueType: 'string', label: '结果' }],
+        },
+        {
+          id: 'n_tp',
+          type: 'toolParams',
+          params: [{ key: 'city', valueType: 'string', required: true, desc: '城市' }],
+        },
+        { id: 'n_ans', type: 'answer', text: '{{$n_tc.answerText$}}' },
+      ],
+      edges: [
+        ['n_start', 'n_tc'],
+        ['n_tc', 'n_plug', 'selectedTools'],
+        ['n_tc', 'n_tp', 'selectedTools'],
+        ['n_tc', 'n_ans'],
+      ],
+    });
+    const tcNode = valid.nodes.find((n) => n.nodeId === 'n_tc')!;
+    expect(tcNode.version).toBe('4.9.2');
+    expect(tcNode.inputs.some((i) => i.key === 'history')).toBe(true);
+    expect(tcNode.outputs.some((o) => o.key === 'system_error_text')).toBe(true);
+
+    const plugNode = valid.nodes.find((n) => n.nodeId === 'n_plug')!;
+    expect(plugNode.pluginId).toBe('6b07adf28256625d557850b5');
+    expect(plugNode.isLatestVersion).toBe(true);
+    expect(plugNode.inputs[0]?.key).toBe('system_forbid_stream');
+    expect(plugNode.inputs[1]?.selectedType).toBe('agentGenerated');
+    expect(plugNode.inputs[1]?.renderTypeList).toEqual(['agentGenerated', 'input', 'reference']);
+    expect(plugNode.outputs.map((o) => o.key)).toEqual(['result', 'system_error_text']);
+
+    const stripped = stripUiNoise(valid.nodes);
+    expect(stripped.find((n) => n.nodeId === 'n_plug')?.pluginId).toBe('6b07adf28256625d557850b5');
+
+    const vOk = validateWorkflow(valid.nodes, valid.edges);
+    expect(vOk.ok).toBe(true);
+    expect(vOk.issues.some((i) => i.code === 'can_edit_constant')).toBe(false);
+
+    // 3. tools 错用普通边连接 pluginModule → 强拦截 tool_edge_wrong_handle
+    const badWrongHandle = validateWorkflow(valid.nodes, [
+      edge('n_start', 'n_tc'),
+      edge('n_tc', 'n_plug'),
+      edge('n_tc', 'n_ans'),
+    ]);
+    expect(badWrongHandle.ok).toBe(false);
+    expect(badWrongHandle.issues.some((i) => i.code === 'tool_edge_wrong_handle')).toBe(true);
+
+    // 4. 带前缀的错 handle（旧版 bug 形状）→ 强拦截 tool_edge_invalid_handle
+    const badPrefixed = validateWorkflow(valid.nodes, [
+      edge('n_start', 'n_tc'),
+      { source: 'n_tc', target: 'n_plug', sourceHandle: 'n_tc-source-selectedTools', targetHandle: 'n_plug-target-left' },
+      edge('n_tc', 'n_ans'),
+    ]);
+    expect(badPrefixed.ok).toBe(false);
+    expect(badPrefixed.issues.some((i) => i.code === 'tool_edge_invalid_handle')).toBe(true);
+
+    // 5. 非 tools 节点发 selectedTools 或指向入口节点 → 强拦截
+    const badSrcTgt = validateWorkflow(valid.nodes, [
+      edge('n_start', 'n_tc'),
+      { source: 'n_start', target: 'n_plug', sourceHandle: 'selectedTools', targetHandle: 'selectedTools' },
+      { source: 'n_tc', target: 'n_start', sourceHandle: 'selectedTools', targetHandle: 'selectedTools' },
+    ]);
+    expect(badSrcTgt.issues.some((i) => i.code === 'tool_edge_invalid_source')).toBe(true);
+    expect(badSrcTgt.issues.some((i) => i.code === 'tool_edge_invalid_target')).toBe(true);
+
+    // 6. 普通工作流直接调用 pluginModule（不经过 tools，显式传引用参数）→ 合法放行
+    const directPlug = buildFromDsl({
+      nodes: [
+        { id: 'n_start', type: 'start' },
+        {
+          id: 'n_plug',
+          type: 'pluginModule',
+          appId: '6b07adf28256625d557850b5',
+          params: [{ key: 'query', valueType: 'string', value: 'n_start:userChatInput' }],
+        },
+        { id: 'n_ans', type: 'answer', text: '{{$n_plug.result$}}' },
+      ],
+      edges: [
+        ['n_start', 'n_plug'],
+        ['n_plug', 'n_ans'],
+      ],
+    });
+    expect(directPlug.nodes[1]?.inputs[1]?.selectedType).toBe('reference');
+    expect(validateWorkflow(directPlug.nodes, directPlug.edges).ok).toBe(true);
   });
 });

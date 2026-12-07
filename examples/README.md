@@ -46,6 +46,23 @@ fastgpt wf ship examples/dsl-loop.json --shadow --skip ui -q "go"
 > - `loopRun`（顺序循环）：起点用 `loopRunStart`（`currentItem` / `currentIndex` 0-based），**无 `loopEnd`**，通过容器 `outputs` 输出末轮快照给下游。
 > - `parallelRun`（并发循环）：起点用 `loopStart`（`loopStartInput` / `loopStartIndex` 1-based），末尾必须接 `loopEnd`，自动汇总 `parallelSuccessResults` / `parallelFullResults` / `parallelStatus`。
 
+## `dsl-plugin.json` 与 `dsl-tool-workflow.json`
+
+工具工作流（`type: "plugin"`）与工具调用节点挂载（`toolCall --selectedTools--> pluginModule`）完整闭环示例：
+
+```bash
+# 1. 创建并发布工具工作流（自动识别 pluginInput 为 plugin 类型，--vars 直接测试 pluginOutput）
+fastgpt wf ship examples/dsl-plugin.json --vars '{"a":7,"b":6}'
+
+# 2. 查看已有工具工作流 appId（复制后填入 dsl-tool-workflow.json 的 <YOUR_PLUGIN_APP_ID>）
+fastgpt wf ls --type plugin
+
+# 3. 交付挂载了该工具的主工作流（wf check 会自动在线校验 pluginModule 必填入参）
+fastgpt wf ship examples/dsl-tool-workflow.json --shadow -q "请用工具计算 13 乘以 9"
+```
+
+> **工具挂载边铁律**：`toolCall`（`tools`）挂载 `pluginModule` / `toolParams` / `tool` / `toolSet` / `stopTool` 时，简写边必须写三元组 `["n_tc", "n_tool", "selectedTools"]`（原生边 `sourceHandle` 与 `targetHandle` 均为 `"selectedTools"`）。
+
 ## 关于 `modelId`
 
 `modelId` 是 24 位十六进制 ObjectId，不是模型名称。获取当前实例真实可用 `modelId`：

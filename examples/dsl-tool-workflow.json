@@ -1,0 +1,39 @@
+{
+  "name": "示例主工作流-工具调用挂载",
+  "nodes": [
+    { "id": "n_start", "type": "start" },
+    {
+      "id": "n_tc",
+      "type": "toolCall",
+      "name": "工具调用",
+      "modelId": "<YOUR_LLM_MODEL_OBJECT_ID>",
+      "systemPrompt": "按需调用已挂载的工具工作流完成计算并直接回答用户。",
+      "userChatInput": "n_start:userChatInput",
+      "isResponseAnswerText": false
+    },
+    {
+      "id": "n_tool",
+      "type": "pluginModule",
+      "name": "calc_prod",
+      "intro": "计算两个数字的乘积并返回结果字符串",
+      "appId": "<YOUR_PLUGIN_APP_ID>",
+      "params": [
+        { "key": "a", "valueType": "number", "required": true, "desc": "第一个数字" },
+        { "key": "b", "valueType": "number", "required": true, "desc": "第二个数字" }
+      ],
+      "outputs": [
+        { "key": "result", "valueType": "string", "label": "乘积结果" }
+      ]
+    },
+    {
+      "id": "n_ans",
+      "type": "answer",
+      "text": "{{$n_tc.answerText$}}"
+    }
+  ],
+  "edges": [
+    ["n_start", "n_tc"],
+    ["n_tc", "n_tool", "selectedTools"],
+    ["n_tc", "n_ans"]
+  ]
+}
