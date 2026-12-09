@@ -645,7 +645,44 @@ export function validateWorkflow(
         typeof inp.value[0] === 'string'
       ) {
         const [refNodeId, refOutKey] = inp.value as [string, string];
-        if (refNodeId !== 'VARIABLE_NODE_ID') {
+        if (refNodeId === 'VARIABLE_NODE_ID') {
+          const BUILTIN_SYSTEM_VARS = new Set([
+            'cTime',
+            'appId',
+            'chatId',
+            'responseChatItemId',
+            'histories',
+            'userId',
+            'teamId',
+            'tmbId',
+          ]);
+          const declaredVars = Array.isArray(opts.chatConfig?.variables)
+            ? (opts.chatConfig!.variables as Array<Record<string, unknown>>)
+            : [];
+          if (declaredVars.length > 0 && !BUILTIN_SYSTEM_VARS.has(refOutKey)) {
+            const matched = declaredVars.find((v) => v && String(v.key ?? '') === refOutKey);
+            if (!matched) {
+              issues.push({
+                code: 'variable_not_declared',
+                severity: 'warning',
+                where: `${n.nodeId}.${inp.key}`,
+                message: `引用了未在 chatConfig.variables 中声明的全局变量 "${refOutKey}"`,
+                fix: `在 chatConfig.variables 或 globalVariable 节点中声明 key="${refOutKey}"（已声明：${declaredVars.map((v) => String(v.key ?? '')).filter(Boolean).join(', ')}）`,
+              });
+            } else {
+              const varVt = String(matched.valueType || 'string');
+              if (inp.valueType === 'any' && varVt !== 'any') {
+                autoFixed.push({
+                  where: `${n.nodeId}.${inp.key}.valueType`,
+                  from: inp.valueType,
+                  to: varVt,
+                  reason: `引用全局变量 VARIABLE_NODE_ID.${refOutKey}（${varVt}），类型不符会被服务端 zod strip 成 null`,
+                });
+                inp.valueType = varVt;
+              }
+            }
+          }
+        } else {
           const targetNode = nodeMap.get(refNodeId);
           if (!targetNode) {
             issues.push({

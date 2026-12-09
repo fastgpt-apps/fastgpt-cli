@@ -21,6 +21,17 @@ import { DslVersionStore } from '../infra/dsl-store.ts';
 import { MODEL_ID_RE, ModelCatalogStore } from '../infra/model-catalog.ts';
 import { runUiCanvasCheck } from '../infra/ui-check.ts';
 import {
+  ALL_APP_LIST_TYPES,
+  APP_FOLDER_TYPES,
+  FOLDER_DEFAULT_AVATAR,
+  assertAppFolderCompatibility,
+  assertNoFolderCycle,
+  collectTargetIds,
+  listAllAppsWithPaths,
+  resolveAppFolderTarget,
+  type ResolvedFolder,
+} from '../infra/folders.ts';
+import {
   extractToolSetMeta,
   fetchToolPreviewNode,
   hydrateToolNodeFromPreview,
@@ -365,6 +376,8 @@ export function registerWfDomain(): void {
       name: z.string().optional().describe('新建应用名称，或更新已有应用时同步改名'),
       type: z.enum(['advanced', 'plugin']).optional().describe('新建应用类型（含 pluginInput 时默认自动设为 plugin 工具工作流）'),
       intro: z.string().optional().describe('应用/工具工作流功能简介（工具工作流的 intro 会被 AI 用于决定是否调用）'),
+      parent: z.string().optional().describe('归属父文件夹（支持路径如 "生产使用"、folderId 或 "/" 根目录）'),
+      'parent-folder': z.string().optional().describe('--parent 别名'),
       cron: z.string().optional().describe('A24/R2：配置定时执行 cron 表达式（如 "0 */5 * * *"）'),
       'cron-tz': z.string().optional().describe('定时执行时区（默认 Asia/Shanghai）'),
       'cron-prompt': z.string().optional().describe('定时执行默认触发提问（默认空串）'),
@@ -451,6 +464,9 @@ export function registerWfDomain(): void {
 
       let resolvedAppType: 'advanced' | 'plugin' = inferAppType(loaded, flags.type);
       const resolvedIntro = flags.intro ?? loaded.intro;
+      const parentSpec = flags.parent ?? flags['parent-folder'];
+      let resolvedParent: ResolvedFolder | undefined;
+      let finalAppName: string | undefined;
 
       if (!appId) {
         // 新建应用前先合并并校验定时配置（防止未配 cronString 却只传 --cron-prompt 时建出空壳应用）
@@ -461,12 +477,23 @@ export function registerWfDomain(): void {
         const appName = flags.shadow
           ? `cli-shadow-${Date.now().toString(36)}`
           : flags.name || loaded.name || `${resolvedAppType === 'plugin' ? 'tool' : 'workflow'}-${Date.now().toString(36)}`;
+        finalAppName = appName;
+
+        // A40：新建前先解析并校验父文件夹类型兼容，避免建出空壳后再报错
+        if (!flags.shadow && parentSpec !== undefined) {
+          resolvedParent = await resolveAppFolderTarget(client, parentSpec, {
+            itemType: resolvedAppType,
+            itemLabel: appName,
+          });
+        }
+
         // app/create 为非幂等接口，保持 retries=0 避免 ECONNRESET 重试产生重复应用
         appId = await client.post<string>(
           '/api/core/app/create',
           {
             name: appName,
             type: resolvedAppType,
+            ...(resolvedParent ? { parentId: resolvedParent.id } : {}),
             ...(resolvedIntro ? { intro: resolvedIntro } : {}),
             ...(resolvedAppType === 'plugin' ? { avatar: 'core/app/type/workflowFill' } : {}),
             modules: loaded.nodes,
@@ -479,9 +506,11 @@ export function registerWfDomain(): void {
           pipelineState.shadowAppId = appId;
         }
       } else {
+        let existingName: string | undefined;
         try {
           const detail = await client.get<AppDetailResp>(`/api/core/app/detail?appId=${encodeURIComponent(appId)}`);
           prevWf = { nodes: nodesOfDetail(detail), edges: detail?.edges ?? [] };
+          existingName = detail?.name;
           if (detail?.type === 'plugin' || detail?.type === 'advanced') {
             resolvedAppType = detail.type;
           }
@@ -494,17 +523,26 @@ export function registerWfDomain(): void {
         } catch {
           /* ignore */
         }
+        finalAppName = flags.name || existingName;
         // 在保留线上 chatConfig 后合并定时参数（支持仅改 --cron-tz 或 --cron-prompt）
         const applied = applyScheduleFlags(mergedChatConfig, cronOpts);
         mergedChatConfig = applied.chatConfig;
         cronMutated = applied.mutated;
 
-        // 更新已有应用时若显式传了 --name 或 --intro，同步更新应用元信息
-        if (flags.name || flags.intro !== undefined) {
+        if (parentSpec !== undefined) {
+          resolvedParent = await resolveAppFolderTarget(client, parentSpec, {
+            itemType: resolvedAppType,
+            itemLabel: finalAppName || appId,
+          });
+        }
+
+        // 更新已有应用时若显式传了 --name / --intro / --parent，同步更新应用元信息
+        if (flags.name || flags.intro !== undefined || resolvedParent !== undefined) {
           await client
             .put(`/api/core/app/update?appId=${encodeURIComponent(appId)}`, {
               ...(flags.name ? { name: flags.name } : {}),
               ...(flags.intro !== undefined ? { intro: flags.intro } : {}),
+              ...(resolvedParent !== undefined ? { parentId: resolvedParent.id } : {}),
             })
             .catch(() => {});
         }
@@ -551,6 +589,13 @@ export function registerWfDomain(): void {
         pipelineState.loaded = finalLoaded;
       }
 
+      const pushedPath =
+        resolvedParent !== undefined && finalAppName
+          ? resolvedParent.id
+            ? `${resolvedParent.path}/${finalAppName}`
+            : finalAppName
+          : undefined;
+
       return {
         ok: true,
         appId,
@@ -560,6 +605,8 @@ export function registerWfDomain(): void {
         nodes: finalLoaded.nodes.length,
         edges: finalLoaded.edges.length,
         autoFixedCount: norm.autoFixed.length,
+        ...(resolvedParent !== undefined ? { parentId: resolvedParent.id } : {}),
+        ...(pushedPath ? { path: pushedPath } : {}),
         ...(mergedChatConfig.scheduledTriggerConfig
           ? { scheduledTriggerConfig: mergedChatConfig.scheduledTriggerConfig }
           : {}),
@@ -853,42 +900,37 @@ export function registerWfDomain(): void {
   });
 
   // ===== 工作流/应用资源管理 =====
-  const ALL_LIST_APP_TYPES = [
-    'simple',
-    'advanced',
-    'plugin',
-    'toolSet',
-    'httpToolSet',
-    'httpPlugin',
-    'mcpToolSet',
-    'folder',
-    'toolFolder',
-  ] as const;
-
   defineCommand({
     name: 'wf ls',
     domain: 'wf',
-    summary: '列出应用与工具工作流（支持 --type plugin|toolSet|httpToolSet / --all 跨目录递归与 --search 关键词筛选）',
+    summary: '列出应用、工具与文件夹（返回分离的 apps / folders 与完整 items，支持 --parent / --all / --type / --search）',
     flags: z.object({
-      all: z.boolean().default(false).describe('递归扫描所有文件夹内的应用与工具'),
+      all: z.boolean().default(false).describe('递归扫描指定目录或全部文件夹内的应用与工具'),
+      parent: z.string().optional().describe('只看指定文件夹下（支持路径如 "生产使用"、folderId 或 "/"）'),
       search: z.string().optional().describe('名称子串搜索'),
-      type: z.enum(ALL_LIST_APP_TYPES).optional().describe('按类型过滤（工作流工具用 plugin，MCP 用 toolSet，HTTP 用 httpToolSet）'),
+      type: z.enum(ALL_APP_LIST_TYPES).optional().describe('按类型过滤（工作流工具用 plugin，MCP 用 toolSet，HTTP 用 httpToolSet）'),
       limit: z.number().default(50).describe('最大返回条数'),
     }),
-    examples: ['fastgpt wf ls', 'fastgpt wf ls --type plugin', 'fastgpt wf ls --all --search 合同'],
+    examples: [
+      'fastgpt wf ls',
+      'fastgpt wf ls --parent 生产使用',
+      'fastgpt wf ls --type plugin --all',
+      'fastgpt wf ls --all --search 合同',
+    ],
     async run({ flags, global }) {
       const acc = resolveAccount(global.account);
       const client = new FastGPTClient(acc.home);
-      type AppRow = { _id: string; name: string; type: string; intro?: string; parentId?: string | null };
+      type AppRow = { _id: string; name: string; type: string; intro?: string; avatar?: string; parentId?: string | null };
       const queryTypes: string[] = flags.type
-        ? flags.all && flags.type !== 'folder' && flags.type !== 'toolFolder'
+        ? flags.all && !APP_FOLDER_TYPES.has(flags.type)
           ? ['folder', 'toolFolder', flags.type]
           : [flags.type]
-        : [...ALL_LIST_APP_TYPES];
+        : [...ALL_APP_LIST_TYPES];
+
       const fetchLevel = async (parentId: string | null, searchKey?: string): Promise<AppRow[]> => {
         const allRows: AppRow[] = [];
         const pageSize = 100;
-        for (let offset = 0; offset < 1000; offset += pageSize) {
+        for (let offset = 0; offset < 2000; offset += pageSize) {
           const raw = await client.post<AppRow[] | { list?: AppRow[]; total?: number }>('/api/core/app/listV2', {
             parentId,
             type: queryTypes,
@@ -904,24 +946,29 @@ export function registerWfDomain(): void {
         return allRows;
       };
 
+      const startFolder = flags.parent !== undefined ? await resolveAppFolderTarget(client, flags.parent) : null;
+      const startParentId = startFolder?.id ?? null;
+      const startPrefix = startFolder?.id ? startFolder.path : '';
+
       const collected: Array<{ id: string; name: string; type: string; intro?: string; parentId: string | null; path: string }> = [];
 
       if (!flags.all) {
-        const list = await fetchLevel(null, flags.search);
+        const list = await fetchLevel(startParentId, flags.search);
         for (const a of list) {
           if (flags.type && a.type !== flags.type) continue;
+          const fullPath = startPrefix ? `${startPrefix}/${a.name}` : a.name;
           collected.push({
             id: a._id,
             name: a.name,
             type: a.type,
             ...(a.intro ? { intro: a.intro } : {}),
             parentId: a.parentId ?? null,
-            path: a.name,
+            path: fullPath,
           });
         }
       } else {
         // 关键修复 N2：BFS 真正递归扫描所有 folder / toolFolder 内的应用与工具
-        const queue: Array<{ parentId: string | null; prefix: string }> = [{ parentId: null, prefix: '' }];
+        const queue: Array<{ parentId: string | null; prefix: string }> = [{ parentId: startParentId, prefix: startPrefix }];
         const visited = new Set<string>();
         while (queue.length > 0) {
           const cur = queue.shift()!;
@@ -930,7 +977,7 @@ export function registerWfDomain(): void {
             if (visited.has(a._id)) continue;
             visited.add(a._id);
             const fullPath = cur.prefix ? `${cur.prefix}/${a.name}` : a.name;
-            if (a.type === 'folder' || a.type === 'toolFolder') {
+            if (APP_FOLDER_TYPES.has(a.type)) {
               queue.push({ parentId: a._id, prefix: fullPath });
             }
             if (flags.type && a.type !== flags.type) continue;
@@ -947,12 +994,187 @@ export function registerWfDomain(): void {
         }
       }
 
-      const sliced = collected.slice(0, flags.limit);
+      // A41：清晰分离 apps（非文件夹）与 folders（文件夹），并保留完整混合列表 items
+      const allApps = collected.filter((x) => !APP_FOLDER_TYPES.has(x.type));
+      const allFolders = collected.filter((x) => APP_FOLDER_TYPES.has(x.type));
+      const appsSliced = allApps.slice(0, flags.limit);
+      const foldersSliced = allFolders.slice(0, flags.limit);
+      const itemsSliced = collected.slice(0, flags.limit);
       return {
         ok: true,
+        ...(startFolder ? { parent: startFolder.path } : {}),
         total: collected.length,
-        hasMore: collected.length > sliced.length,
-        apps: sliced,
+        appCount: allApps.length,
+        folderCount: allFolders.length,
+        hasMore: collected.length > itemsSliced.length,
+        apps: appsSliced,
+        folders: foldersSliced,
+        items: itemsSliced,
+      };
+    },
+  });
+
+  defineCommand({
+    name: 'wf mkdir',
+    domain: 'wf',
+    summary: '新建应用文件夹或工具文件夹（自动使用官方图标，支持 --parent 嵌套创建）',
+    mutating: true,
+    positionals: [{ name: 'name', required: true, desc: '文件夹名称' }],
+    flags: z.object({
+      type: z.enum(['folder', 'toolFolder']).default('folder').describe('文件夹类型：folder（普通应用）或 toolFolder（工具/插件）'),
+      parent: z.string().optional().describe('父文件夹（支持路径、folderId 或 "/"）'),
+      intro: z.string().optional().describe('文件夹简介'),
+      avatar: z.string().optional().describe('图标路径（默认 /imgs/files/folder.svg）'),
+    }),
+    examples: [
+      'fastgpt wf mkdir 生产使用',
+      'fastgpt wf mkdir 生产使用-工具 --type toolFolder',
+      'fastgpt wf mkdir 合同审查 --parent 生产使用',
+    ],
+    async run({ args, flags, global }) {
+      const name = String(args.name ?? '').trim();
+      if (!name) {
+        throw cliError('missing_argument', { message: '文件夹名称不能为空' });
+      }
+      const acc = resolveAccount(global.account);
+      const client = new FastGPTClient(acc.home);
+
+      let resolvedParent: ResolvedFolder | null = null;
+      if (flags.parent !== undefined) {
+        resolvedParent = await resolveAppFolderTarget(client, flags.parent, {
+          itemType: flags.type,
+          itemLabel: name,
+        });
+      }
+
+      const avatar = flags.avatar || FOLDER_DEFAULT_AVATAR;
+      const parentId = resolvedParent?.id ?? null;
+      const id = await client.post<string>(
+        '/api/core/app/create',
+        {
+          name,
+          type: flags.type,
+          avatar,
+          parentId,
+          ...(flags.intro ? { intro: flags.intro } : {}),
+        },
+        { retries: 0 },
+      );
+
+      const fullPath = resolvedParent?.id ? `${resolvedParent.path}/${name}` : name;
+      return {
+        ok: true,
+        id,
+        appId: id,
+        name,
+        type: flags.type,
+        avatar,
+        parentId,
+        path: fullPath,
+      };
+    },
+  });
+
+  defineCommand({
+    name: 'wf mv',
+    domain: 'wf',
+    summary: '移动单个或批量应用/工具/文件夹到目标目录（支持路径、folderId、"/" 根目录，前置拦截类型错配）',
+    mutating: true,
+    positionals: [
+      { name: 'appId', required: false, desc: '单个应用或文件夹 ID（批量移动时可省略，改用 --ids 或 --ids-file）' },
+    ],
+    flags: z.object({
+      to: z.string().describe('目标文件夹（支持路径如 "生产使用"、folderId，或 "/" 移回根目录）'),
+      ids: z.string().optional().describe('批量移动的 ID 列表（逗号或空白分隔）'),
+      'ids-file': z.string().optional().describe('从文件读取待移动 ID 列表（每行一个）'),
+      'dry-run': z.boolean().default(false).describe('仅校验并预览移动计划，不落库'),
+    }),
+    examples: [
+      'fastgpt wf mv 67... --to 生产使用',
+      'fastgpt wf mv --ids id1,id2,id3 --to 生产使用-工具',
+      'fastgpt wf mv 67... --to /',
+    ],
+    async run({ args, flags, global }) {
+      const targetIds = collectTargetIds({
+        single: args.appId ? String(args.appId) : undefined,
+        ids: flags.ids,
+        idsFile: flags['ids-file'],
+      });
+      if (targetIds.length === 0) {
+        throw cliError('missing_argument', {
+          message: '请传入待移动的应用/文件夹 ID，或使用 --ids / --ids-file',
+          hint: '示例：fastgpt wf mv <appId> --to 生产使用',
+        });
+      }
+
+      const acc = resolveAccount(global.account);
+      const client = new FastGPTClient(acc.home);
+      const all = await listAllAppsWithPaths(client);
+      const byId = new Map(all.map((a) => [a.id, a]));
+      const dest = await resolveAppFolderTarget(client, flags.to, { preloaded: all });
+
+      // 全量前置校验：存在性、防自嵌套成环、普通/工具文件夹类型匹配
+      const items = targetIds.map((id) => {
+        const entry = byId.get(id);
+        if (!entry) {
+          throw cliError('app_not_found', {
+            message: `未找到应用或文件夹 ID："${id}"`,
+            hint: '运行 fastgpt wf ls --all 查看已有应用与文件夹 ID',
+            nextCommand: 'fastgpt wf ls --all',
+          });
+        }
+        if (APP_FOLDER_TYPES.has(entry.type)) {
+          assertNoFolderCycle(entry.id, dest.id, byId);
+        }
+        assertAppFolderCompatibility(entry.type, dest, entry.name);
+        return entry;
+      });
+
+      const planned = items.map((item) => ({
+        id: item.id,
+        name: item.name,
+        type: item.type,
+        fromPath: item.path,
+        toPath: dest.id ? `${dest.path}/${item.name}` : item.name,
+        parentId: dest.id,
+      }));
+
+      if (flags['dry-run']) {
+        return {
+          ok: true,
+          dryRun: true,
+          to: dest,
+          count: planned.length,
+          planned,
+        };
+      }
+
+      for (const item of items) {
+        await client.put(`/api/core/app/update?appId=${encodeURIComponent(item.id)}`, {
+          parentId: dest.id,
+        });
+      }
+
+      // 移动后回读最新目录树，确认实际落位路径
+      const after = await listAllAppsWithPaths(client);
+      const afterById = new Map(after.map((a) => [a.id, a]));
+      const moved = items.map((item) => {
+        const cur = afterById.get(item.id);
+        return {
+          id: item.id,
+          name: item.name,
+          type: item.type,
+          fromPath: item.path,
+          toPath: cur?.path ?? (dest.id ? `${dest.path}/${item.name}` : item.name),
+          parentId: cur?.parentId ?? dest.id,
+        };
+      });
+
+      return {
+        ok: true,
+        to: dest,
+        movedCount: moved.length,
+        moved,
       };
     },
   });
@@ -1096,6 +1318,8 @@ export function registerWfDomain(): void {
       app: z.string().optional().describe('更新已有 MCP/HTTP 工具集时传入 appId'),
       name: z.string().optional().describe('新建或更新工具集名称'),
       intro: z.string().optional().describe('工具集功能简介'),
+      parent: z.string().optional().describe('归属父工具文件夹（支持路径如 "生产使用-工具"、folderId 或 "/"）'),
+      'parent-folder': z.string().optional().describe('--parent 别名'),
       type: z.enum(['plugin', 'toolSet', 'httpToolSet']).optional().describe('ls 时按类型筛选'),
       search: z.string().optional().describe('ls 时按名称关键词筛选'),
       all: z.boolean().default(false).describe('ls 时递归扫描所有工具文件夹'),
@@ -1288,18 +1512,33 @@ export function registerWfDomain(): void {
       if (action === 'create-mcp' || action === 'update-mcp' || action === 'sync-mcp') {
         const headerSecret = parseHeaderSecretFlags(flags.header);
         const targetAppId = flags.app ?? (args.target ? parseToolRef(String(args.target)).appId : undefined);
+        const parentSpec = flags.parent ?? flags['parent-folder'];
+        const resolvedParent =
+          parentSpec !== undefined
+            ? await resolveAppFolderTarget(client, parentSpec, {
+                itemType: 'toolSet',
+                itemLabel: flags.name || targetAppId || 'MCP 工具集',
+              })
+            : undefined;
         const res = await upsertMcpToolSet(client, {
           appId: targetAppId,
           name: flags.name,
           intro: flags.intro,
+          parentId: resolvedParent?.id,
           url: flags.url,
           headerSecret,
           toolsFile: flags['tools-file'],
         });
+        if (targetAppId && resolvedParent !== undefined) {
+          await client
+            .put(`/api/core/app/update?appId=${encodeURIComponent(res.appId)}`, { parentId: resolvedParent.id })
+            .catch(() => {});
+        }
         return {
           ok: true,
           kind: 'mcp',
           ...res,
+          ...(resolvedParent !== undefined ? { parentId: resolvedParent.id, parentPath: resolvedParent.path } : {}),
           next: res.tools[0]
             ? `fastgpt wf tool test ${res.tools[0].toolId} --params '{}'`
             : `fastgpt wf tool inspect ${res.appId}`,
@@ -1310,6 +1549,14 @@ export function registerWfDomain(): void {
       if (action === 'create-http' || action === 'update-http') {
         const headerSecret = parseHeaderSecretFlags(flags.header);
         const targetAppId = flags.app ?? (args.target ? parseToolRef(String(args.target)).appId : undefined);
+        const parentSpec = flags.parent ?? flags['parent-folder'];
+        const resolvedParent =
+          parentSpec !== undefined
+            ? await resolveAppFolderTarget(client, parentSpec, {
+                itemType: 'httpToolSet',
+                itemLabel: flags.name || targetAppId || 'HTTP 工具集',
+              })
+            : undefined;
         let singleTool;
         if (flags['tool-name'] || flags.path) {
           const parsedParams: HttpToolParamSpec[] = (flags.param ?? []).map((raw) => {
@@ -1334,6 +1581,7 @@ export function registerWfDomain(): void {
           appId: targetAppId,
           name: flags.name,
           intro: flags.intro,
+          parentId: resolvedParent?.id,
           baseUrl: flags.url,
           headerSecret,
           customHeaders: flags['custom-headers'],
@@ -1342,10 +1590,16 @@ export function registerWfDomain(): void {
           specFile: flags.file,
           singleTool,
         });
+        if (targetAppId && resolvedParent !== undefined) {
+          await client
+            .put(`/api/core/app/update?appId=${encodeURIComponent(res.appId)}`, { parentId: resolvedParent.id })
+            .catch(() => {});
+        }
         return {
           ok: true,
           kind: 'http',
           ...res,
+          ...(resolvedParent !== undefined ? { parentId: resolvedParent.id, parentPath: resolvedParent.path } : {}),
           next: res.tools[0]
             ? `fastgpt wf tool test ${res.tools[0].toolId} --params '{}'`
             : `fastgpt wf tool inspect ${res.appId}`,

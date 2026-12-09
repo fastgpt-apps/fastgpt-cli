@@ -159,6 +159,12 @@ export const ERROR_REGISTRY = {
     nextCommand: 'fastgpt kb ls --all',
     actionRequired: 'self',
   },
+  folder_not_found: {
+    category: Category.resource,
+    message: '目标文件夹不存在或路径未命中',
+    hint: '用 wf ls --all / kb ls --all 查看已有文件夹，或先用 mkdir 创建',
+    actionRequired: 'self',
+  },
   dsl_version_not_found: {
     category: Category.resource,
     message: '本地不存在指定的 DSL 快照版本',

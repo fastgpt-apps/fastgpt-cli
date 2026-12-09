@@ -21,6 +21,17 @@ import {
   upsertMcpToolSet,
   validateToolTestParams,
 } from '../src/infra/tools.ts';
+import {
+  FOLDER_DEFAULT_AVATAR,
+  assertAppFolderCompatibility,
+  assertNoFolderCycle,
+  collectTargetIds,
+  listAllAppsWithPaths,
+  listAllDatasetsWithPaths,
+  matchFolderByIdOrPath,
+  normalizeFolderPathInput,
+  requiredAppFolderType,
+} from '../src/infra/folders.ts';
 import { CliError } from '../src/core/errors.ts';
 
 describe('实测报告全量回归测试 (A1–A20)', () => {
@@ -1292,6 +1303,227 @@ describe('本轮 Bug 修复与 R2 新功能回归测试 (A21–A28 / R2)', () =>
     } finally {
       server.stop(true);
       fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
+
+  test('A37: globalVariable 展开 outputs、合入 chatConfig.variables 并自动重写下游引用为 VARIABLE_NODE_ID', () => {
+    const built = buildFromDsl({
+      nodes: [
+        { id: 'n_start', type: 'start' },
+        {
+          id: 'n_vars',
+          type: 'globalVariable',
+          variables: [
+            { key: 'kbId', label: '知识库ID', valueType: 'string', defaultValue: 'kb_default' },
+            { key: 'docLimit', label: '文档上限', valueType: 'number', defaultValue: 5 },
+          ],
+        },
+        {
+          id: 'n_code',
+          type: 'code',
+          inputs: { kb: 'n_vars:kbId', lim: 'n_vars:docLimit' },
+          code: 'function main({kb, lim}){ return { out: kb + ":" + lim }; }',
+          outputs: [{ key: 'out', valueType: 'string' }],
+        },
+        {
+          id: 'n_ans',
+          type: 'answer',
+          text: '变量值={{$n_vars.kbId$}}，结果={{$n_code.out$}}',
+        },
+      ],
+      edges: [
+        ['n_start', 'n_code'],
+        ['n_code', 'n_ans'],
+      ],
+    });
+
+    // 1. globalVariable 节点 outputs 必须完整展开且每项含 id = key
+    const gvNode = built.nodes.find((n) => n.nodeId === 'n_vars')!;
+    expect(gvNode.flowNodeType).toBe('globalVariable');
+    expect(gvNode.outputs.map((o) => ({ id: o.id, key: o.key, valueType: o.valueType }))).toEqual([
+      { id: 'kbId', key: 'kbId', valueType: 'string' },
+      { id: 'docLimit', key: 'docLimit', valueType: 'number' },
+    ]);
+
+    // 2. 自动合入 chatConfig.variables 并置 hasChatConfig = true
+    expect(built.hasChatConfig).toBe(true);
+    const vars = built.chatConfig.variables as Array<Record<string, unknown>>;
+    expect(vars.map((v) => v.key)).toEqual(['kbId', 'docLimit']);
+    expect(vars[0]?.defaultValue).toBe('kb_default');
+    expect(vars[1]?.defaultValue).toBe(5);
+
+    // 3. 下游数组引用与模板占位符均自动重写为 FastGPT 4.18 真实识别的 VARIABLE_NODE_ID
+    const codeNode = built.nodes.find((n) => n.nodeId === 'n_code')!;
+    const kbInp = codeNode.inputs.find((i) => i.key === 'kb')!;
+    const limInp = codeNode.inputs.find((i) => i.key === 'lim')!;
+    expect(kbInp.value).toEqual(['VARIABLE_NODE_ID', 'kbId']);
+    expect(limInp.value).toEqual(['VARIABLE_NODE_ID', 'docLimit']);
+
+    const ansNode = built.nodes.find((n) => n.nodeId === 'n_ans')!;
+    const textInp = ansNode.inputs.find((i) => i.key === 'text')!;
+    expect(textInp.value).toBe('变量值={{$VARIABLE_NODE_ID.kbId$}}，结果={{$n_code.out$}}');
+
+    // 4. validateWorkflow 通过且将 code 节点 any 类型自动对齐为变量声明类型（string / number），不误报 unreachable_node
+    const res = validateWorkflow(built.nodes, built.edges, { chatConfig: built.chatConfig });
+    expect(res.ok).toBe(true);
+    expect(res.errors).toHaveLength(0);
+    expect(res.issues.some((i) => i.code === 'unreachable_node' && i.where === 'n_vars')).toBe(false);
+    const checkedCode = res.nodes.find((n) => n.nodeId === 'n_code')!;
+    expect(checkedCode.inputs.find((i) => i.key === 'kb')?.valueType).toBe('string');
+    expect(checkedCode.inputs.find((i) => i.key === 'lim')?.valueType).toBe('number');
+
+    // 5. 引用未声明全局变量触发 variable_not_declared warning，内置系统变量 cTime 放行
+    const warnWf = buildFromDsl({
+      nodes: [
+        { id: 'n_start', type: 'start' },
+        { id: 'n_vars', type: 'globalVariable', variables: [{ key: 'kbId', valueType: 'string' }] },
+        {
+          id: 'n_c',
+          type: 'code',
+          inputs: { ghost: 'VARIABLE_NODE_ID:missingKey', now: 'VARIABLE_NODE_ID:cTime' },
+          code: 'function main(){ return {}; }',
+        },
+      ],
+      edges: [['n_start', 'n_c']],
+    });
+    const warnRes = validateWorkflow(warnWf.nodes, warnWf.edges, { chatConfig: warnWf.chatConfig });
+    expect(warnRes.ok).toBe(true);
+    expect(warnRes.issues.some((i) => i.code === 'variable_not_declared' && i.where === 'n_c.ghost')).toBe(true);
+    expect(warnRes.issues.some((i) => i.code === 'variable_not_declared' && i.where === 'n_c.now')).toBe(false);
+  });
+
+  test('A38–A41: 文件夹路径解析、普通/工具类型防呆、防自嵌套成环、批量 ID 收集、BFS 遍历与 CLI 契约', async () => {
+    expect(FOLDER_DEFAULT_AVATAR).toBe('/imgs/files/folder.svg');
+
+    // 1. 路径规范化
+    expect(normalizeFolderPathInput('/')).toBe('/');
+    expect(normalizeFolderPathInput('  root  ')).toBe('/');
+    expect(normalizeFolderPathInput('/生产使用//子目录/')).toBe('生产使用/子目录');
+
+    // 2. 应用/工具文件夹类型匹配防呆
+    expect(requiredAppFolderType('advanced')).toBe('folder');
+    expect(requiredAppFolderType('folder')).toBe('folder');
+    expect(requiredAppFolderType('plugin')).toBe('toolFolder');
+    expect(requiredAppFolderType('toolSet')).toBe('toolFolder');
+    expect(requiredAppFolderType('httpToolSet')).toBe('toolFolder');
+    expect(requiredAppFolderType('toolFolder')).toBe('toolFolder');
+
+    const appDir = { id: '6b1600000000000000000001', path: '生产使用', type: 'folder' as const };
+    const toolDir = { id: '6b1600000000000000000002', path: '生产使用-工具', type: 'toolFolder' as const };
+    const rootDir = { id: null, path: '/', type: null };
+
+    expect(() => assertAppFolderCompatibility('advanced', appDir, '合同助手')).not.toThrow();
+    expect(() => assertAppFolderCompatibility('plugin', toolDir, '算价工具')).not.toThrow();
+    expect(() => assertAppFolderCompatibility('plugin', rootDir)).not.toThrow();
+    expect(() => assertAppFolderCompatibility('plugin', appDir, '算价工具')).toThrow(CliError);
+    expect(() => assertAppFolderCompatibility('advanced', toolDir, '合同助手')).toThrow(CliError);
+    expect(() => assertAppFolderCompatibility('folder', toolDir, '子目录')).toThrow(CliError);
+
+    // 3. 防自嵌套成环
+    const byId = new Map([
+      ['f1', { id: 'f1', parentId: null, path: 'A' }],
+      ['f2', { id: 'f2', parentId: 'f1', path: 'A/B' }],
+      ['f3', { id: 'f3', parentId: 'f2', path: 'A/B/C' }],
+      ['f4', { id: 'f4', parentId: null, path: 'D' }],
+    ]);
+    expect(() => assertNoFolderCycle('f1', 'f1', byId)).toThrow(CliError);
+    expect(() => assertNoFolderCycle('f1', 'f3', byId)).toThrow(CliError);
+    expect(() => assertNoFolderCycle('f1', 'f4', byId)).not.toThrow();
+    expect(() => assertNoFolderCycle('f1', null, byId)).not.toThrow();
+
+    // 4. 路径匹配（根目录 / ID / 精确路径 / 唯一短名 / 重名歧义报错 / 不存在报错）
+    const folders = [
+      { id: '6b1600000000000000000001', name: '生产使用', type: 'folder', path: '生产使用' },
+      { id: '6b1600000000000000000002', name: '归档', type: 'folder', path: '生产使用/归档' },
+      { id: '6b1600000000000000000003', name: '测试使用', type: 'folder', path: '测试使用' },
+      { id: '6b1600000000000000000004', name: '归档', type: 'folder', path: '测试使用/归档' },
+      { id: '6b1600000000000000000005', name: '生产使用-工具', type: 'toolFolder', path: '生产使用-工具' },
+    ];
+    expect(matchFolderByIdOrPath(folders, '/', '应用', 'fastgpt wf ls')).toEqual({ id: null, path: '/', type: null });
+    expect(matchFolderByIdOrPath(folders, '6b1600000000000000000005', '应用', 'fastgpt wf ls').type).toBe('toolFolder');
+    expect(matchFolderByIdOrPath(folders, '生产使用/归档', '应用', 'fastgpt wf ls').id).toBe('6b1600000000000000000002');
+    expect(matchFolderByIdOrPath(folders, '生产使用', '应用', 'fastgpt wf ls').id).toBe('6b1600000000000000000001');
+    expect(() => matchFolderByIdOrPath(folders, '归档', '应用', 'fastgpt wf ls')).toThrow(CliError);
+    expect(() => matchFolderByIdOrPath(folders, '不存在目录', '应用', 'fastgpt wf ls')).toThrow(CliError);
+
+    // 5. collectTargetIds（单条 + 逗号列表 + 文件去重去注释）
+    const tmpIdsFile = path.join(os.tmpdir(), `fgpt-ids-${Date.now()}.txt`);
+    fs.writeFileSync(tmpIdsFile, '# comment\nid2\n\nid3\n');
+    try {
+      expect(collectTargetIds({ single: 'id1', ids: 'id2, id4', idsFile: tmpIdsFile })).toEqual(['id1', 'id2', 'id4', 'id3']);
+    } finally {
+      fs.rmSync(tmpIdsFile, { force: true });
+    }
+
+    // 6. BFS 遍历应用与知识库目录树
+    const server = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        const url = new URL(req.url);
+        const body = (await req.json().catch(() => ({}))) as { parentId?: string | null };
+        if (url.pathname === '/api/core/app/listV2') {
+          if (!body.parentId) {
+            return Response.json({
+              code: 200,
+              data: {
+                list: [
+                  { _id: 'dir1', name: '生产使用', type: 'folder', parentId: null },
+                  { _id: 'appRoot', name: '根应用', type: 'advanced', parentId: null },
+                ],
+                total: 2,
+              },
+            });
+          }
+          if (body.parentId === 'dir1') {
+            return Response.json({
+              code: 200,
+              data: { list: [{ _id: 'appChild', name: '合同助手', type: 'advanced', parentId: 'dir1' }], total: 1 },
+            });
+          }
+          return Response.json({ code: 200, data: { list: [], total: 0 } });
+        }
+        if (url.pathname === '/api/core/dataset/list') {
+          if (!body.parentId) {
+            return Response.json({ code: 200, data: [{ _id: 'kdir1', name: '制度目录', type: 'folder', parentId: null }] });
+          }
+          if (body.parentId === 'kdir1') {
+            return Response.json({ code: 200, data: [{ _id: 'kb1', name: '法务库', type: 'dataset', parentId: 'kdir1' }] });
+          }
+          return Response.json({ code: 200, data: [] });
+        }
+        return Response.json({ code: 200, data: {} });
+      },
+    });
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'fgpt-folder-bfs-'));
+    try {
+      const client = new FastGPTClient(tmpHome);
+      client.saveConfig({ base: `http://127.0.0.1:${server.port}` });
+      fs.writeFileSync(path.join(tmpHome, 'cookies.json'), JSON.stringify({ fastgpt_token: 'mock' }));
+
+      const apps = await listAllAppsWithPaths(client);
+      expect(apps.map((a) => `${a.type}:${a.path}`)).toEqual(['folder:生产使用', 'advanced:根应用', 'advanced:生产使用/合同助手']);
+
+      const kbs = await listAllDatasetsWithPaths(client);
+      expect(kbs.map((k) => `${k.type}:${k.path}`)).toEqual(['folder:制度目录', 'dataset:制度目录/法务库']);
+    } finally {
+      server.stop(true);
+      fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
+
+    // 7. CLI 自省契约：wf mkdir / wf mv / kb mkdir / kb mv + wf push --parent 均已注册
+    for (const cmd of ['wf mkdir', 'wf mv', 'kb mkdir', 'kb mv', 'wf push']) {
+      const proc = Bun.spawnSync(['bun', 'src/index.ts', 'describe', ...cmd.split(' ')], { stdout: 'pipe', stderr: 'pipe' });
+      expect(proc.exitCode).toBe(0);
+      const parsed = JSON.parse(proc.stdout.toString());
+      expect(parsed.name).toBe(cmd);
+      if (cmd === 'wf push') {
+        expect(parsed.flags.some((f: any) => f.flag === '--parent')).toBe(true);
+        expect(parsed.flags.some((f: any) => f.flag === '--parent-folder')).toBe(true);
+      }
+      if (cmd === 'wf mv' || cmd === 'kb mv') {
+        expect(parsed.flags.some((f: any) => f.flag === '--to')).toBe(true);
+        expect(parsed.flags.some((f: any) => f.flag === '--ids')).toBe(true);
+      }
     }
   });
 });

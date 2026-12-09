@@ -61,8 +61,8 @@ fastgpt schema chat
 |---|---|---|
 | **元自省** | `status` / `help` / `describe` / `schema` | 环境体检、域路由、精确参数 Schema、36 节点契约 |
 | **`env`** | `env init` / `login` / `logout` / `account` / `key` / `model` / `dsl` | 多实例账号隔离、OpenAPI Key 管理、24 位 `modelId` 缓存、实例 DSL 版本快照 |
-| **`wf`** | `wf ship`（`lint → check → push → diff → test → ui`） / `wf tool` / `wf schedule` / `wf ver` / `wf ls` / `wf get` / `wf rm` | 工作流静态校验、三类工具（工作流/MCP/HTTP）创建挂载与统一单测、草稿/正式双步发布、定时触发配置、版本对比与回滚 |
-| **`kb`** | `kb ingest`（`plan → upload → tag → wait`） / `kb ls` / `kb get` / `kb create` / `kb update` / `kb doc` / `kb search` / `kb rm` | 文件/目录/图片/表格/URL/文本自动路由入库、按维度名自动解析 `tagId` 批量打标、训练轮询与召回验证 |
+| **`wf`** | `wf ship`（`lint → check → push → diff → test → ui`） / `wf tool` / `wf mkdir` / `wf mv` / `wf schedule` / `wf ver` / `wf ls` / `wf get` / `wf rm` | 工作流静态校验、三类工具（工作流/MCP/HTTP）创建挂载与统一单测、文件夹归类与移动（前置类型防呆）、草稿/正式双步发布、定时触发配置、版本对比与回滚 |
+| **`kb`** | `kb ingest`（`plan → upload → tag → wait`） / `kb ls` / `kb mkdir` / `kb mv` / `kb get` / `kb create` / `kb update` / `kb doc` / `kb search` / `kb rm` | 文件/目录/图片/表格/URL/文本自动路由入库、按路径管理知识库文件夹与批量移动、维度名自动解析 `tagId` 打标、训练轮询与召回验证 |
 | **`run`** | `run` / `run upload` / `run batch` / `run logs` / `run trace` | OpenAPI 对话、本地文件免隧道直传、单进程并发批量执行与 JSONL 断点续跑、日志失败分级与节点/子链路轨迹 |
 | **`iam`** | `iam access` / `iam member` | 应用/知识库协作者权限读写（1 管理 + 2 写 + 4 读）与团队成员管理 |
 
@@ -94,6 +94,13 @@ fastgpt wf schedule <appId>
 fastgpt wf schedule <appId> --cron "0 9 * * 1-5" --tz Asia/Shanghai --prompt "每日巡检"
 fastgpt wf schedule <appId> --off
 
+# 创建应用/工具文件夹并直接归档发布或批量移动（支持路径、folderId 与 "/" 根目录，前置拦截类型错配）
+fastgpt wf mkdir 生产使用
+fastgpt wf mkdir 生产使用-工具 --type toolFolder
+fastgpt wf push wf.json --name 合同助手 --parent 生产使用
+fastgpt wf mv --ids <id1>,<id2> --to 生产使用
+fastgpt wf ls --parent 生产使用
+
 # 导出工作流（默认裁剪 UI 坐标噪声，节省约 55% 上下文）
 fastgpt wf get <appId> --out wf.json
 ```
@@ -124,6 +131,11 @@ fastgpt kb ingest <kbId> ./docs --ext pdf,md --pairs "文档类型=技术文档,
 
 # 从 ID 文件分批补标签（自动解析维度名到 tagId 与 tagType，支持 --dry-run 预览）
 fastgpt kb tag set <kbId> --ids-file ids.txt --pairs "文档类型=技术文档,来源=企微" --mode add --dry-run
+
+# 知识库文件夹创建、指定目录建库与批量移动
+fastgpt kb mkdir 生产使用
+fastgpt kb create --name 合同制度库 --parent 生产使用
+fastgpt kb mv --ids <kbId1>,<kbId2> --to 生产使用
 ```
 
 ---

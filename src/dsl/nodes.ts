@@ -256,17 +256,59 @@ defineNode({
   },
 });
 
+/** 将简写全局变量项规范化为 FastGPT 4.18 chatConfig.variables 条目 */
+export function normalizeChatConfigVariable(v: Record<string, unknown>): Record<string, unknown> {
+  const key = String(v.key ?? '').trim();
+  const valueType = String(v.valueType || 'string');
+  const hasDefault = v.defaultValue !== undefined && v.defaultValue !== null;
+  // FastGPT 4.18：带 defaultValue 且未显式指定 type 时用 custom（内部默认值）或 input（允许调用方 --vars 覆盖且有 defaultValue）
+  const varType = String(v.type || 'input');
+  return {
+    id: String(v.id || key),
+    key,
+    label: String(v.label || key),
+    type: varType,
+    valueType,
+    required: Boolean(v.required ?? false),
+    description: String(v.description ?? v.desc ?? ''),
+    ...(hasDefault ? { defaultValue: v.defaultValue } : {}),
+    ...(Array.isArray(v.enums) ? { enums: v.enums } : {}),
+  };
+}
+
 defineNode({
   type: 'globalVariable',
   flowNodeType: 'globalVariable',
   category: 'entry',
-  summary: '全局变量声明节点',
+  summary:
+    '全局变量声明节点（A37：自动展开 outputs、同步写入 chatConfig.variables，并将对本节点的引用桥接为 VARIABLE_NODE_ID 以在 4.18 运行时生效）',
   requiredFields: [],
-  optionalFields: { variables: 'Array<{key,valueType?,defaultValue?}>' },
+  optionalFields: {
+    variables: 'Array<{key,valueType?,defaultValue?,label?,required?,type?,description?}>',
+  },
   refFields: [],
   outputs: ['<var.key>'],
-  example: { id: 'n_vars', type: 'globalVariable', variables: [] },
-  build: (id, o) => baseNode(id, 'globalVariable', '全局变量', o, [], []),
+  example: {
+    id: 'n_vars',
+    type: 'globalVariable',
+    variables: [
+      { key: 'kbId', valueType: 'string', defaultValue: 'abc', description: '知识库 ID' },
+      { key: 'docLimit', valueType: 'number', defaultValue: 5 },
+    ],
+  },
+  build: (id, o) => {
+    const vars = Array.isArray(o.variables)
+      ? (o.variables as Array<Record<string, unknown>>).filter((v) => v && typeof v.key === 'string' && v.key.trim())
+      : [];
+    const outputs: FlowNodeIO[] = vars.map((v) => ({
+      id: String(v.key).trim(),
+      key: String(v.key).trim(),
+      label: String(v.label || v.key).trim(),
+      valueType: String(v.valueType || 'string'),
+      type: 'static',
+    }));
+    return baseNode(id, 'globalVariable', '全局变量', o, [], outputs);
+  },
 });
 
 // ---------- 2. AI 推理与抽取 ----------
@@ -1516,6 +1558,40 @@ export function getNodeSchema(nodeType: string, snapshot?: DslSnapshot | null): 
   };
 }
 
+/** 递归将指向 globalVariable 虚拟节点的引用改写为 FastGPT 4.18 运行时识别的 VARIABLE_NODE_ID */
+function rewriteGlobalVarRefs(val: unknown, gvVarsByNode: Map<string, Set<string>>): unknown {
+  if (typeof val === 'string') {
+    let out = val;
+    for (const [gvId, keys] of gvVarsByNode) {
+      if (!out.includes(gvId)) continue;
+      for (const k of keys) {
+        out = out.replaceAll(`{{$${gvId}.${k}$}}`, `{{$VARIABLE_NODE_ID.${k}$}}`);
+      }
+    }
+    return out;
+  }
+  if (Array.isArray(val)) {
+    if (
+      val.length === 2 &&
+      typeof val[0] === 'string' &&
+      typeof val[1] === 'string' &&
+      gvVarsByNode.get(val[0])?.has(val[1])
+    ) {
+      return ['VARIABLE_NODE_ID', val[1]];
+    }
+    return val.map((item) => rewriteGlobalVarRefs(item, gvVarsByNode));
+  }
+  if (val && typeof val === 'object') {
+    const rec = val as Record<string, unknown>;
+    const next: Record<string, unknown> = {};
+    for (const [k, v] of Object.entries(rec)) {
+      next[k] = rewriteGlobalVarRefs(v, gvVarsByNode);
+    }
+    return next;
+  }
+  return val;
+}
+
 /** 将简写 DSL 或 FastGPT 原生导出 JSON 转为标准 { nodes, edges, chatConfig, hasChatConfig } */
 export function buildFromDsl(dsl: {
   nodes?: Array<Record<string, unknown>>;
@@ -1543,6 +1619,9 @@ export function buildFromDsl(dsl: {
   }
 
   const nodes: FlowNode[] = [];
+  const gvVarsByNode = new Map<string, Set<string>>();
+  const collectedGlobalVars: Array<Record<string, unknown>> = [];
+
   for (const specObj of rawNodes) {
     const typeName = String(specObj.type ?? '');
     const spec = NODE_REGISTRY.get(typeName);
@@ -1555,19 +1634,58 @@ export function buildFromDsl(dsl: {
       });
     }
     const { type: _t, id, ...rest } = specObj;
+    const nodeId = String(id ?? `n_${nodes.length + 1}`);
     const opts: Record<string, unknown> = { ...rest };
     // 仅对声明的 refFields 展开 "nodeId:outputKey" 简写，绝不误伤 model/name/url！
     for (const rf of spec.refFields) {
       if (rf in opts) opts[rf] = normalizeRef(opts[rf]);
     }
-    nodes.push(spec.build(String(id ?? `n_${nodes.length + 1}`), opts));
+    if (typeName === 'globalVariable' && Array.isArray(opts.variables)) {
+      const keySet = new Set<string>();
+      for (const v of opts.variables as Array<Record<string, unknown>>) {
+        if (!v || typeof v.key !== 'string' || !v.key.trim()) continue;
+        const norm = normalizeChatConfigVariable(v);
+        keySet.add(String(norm.key));
+        collectedGlobalVars.push(norm);
+      }
+      if (keySet.size > 0) gvVarsByNode.set(nodeId, keySet);
+    }
+    nodes.push(spec.build(nodeId, opts));
+  }
+
+  const chatConfig: Record<string, unknown> = hasChatConfig
+    ? structuredClone(dsl.chatConfig!)
+    : { variables: [], entryPoints: [] };
+  let finalHasChatConfig = hasChatConfig;
+
+  // A37 治本：将 globalVariable 节点声明同步合入 chatConfig.variables，并将下游引用桥接为 VARIABLE_NODE_ID
+  if (collectedGlobalVars.length > 0) {
+    const existingVars = Array.isArray(chatConfig.variables)
+      ? (chatConfig.variables as Array<Record<string, unknown>>)
+      : [];
+    const seenKeys = new Set(existingVars.map((v) => String(v?.key ?? '')).filter(Boolean));
+    const mergedVars = [...existingVars];
+    for (const v of collectedGlobalVars) {
+      const k = String(v.key);
+      if (!seenKeys.has(k)) {
+        seenKeys.add(k);
+        mergedVars.push(v);
+      }
+    }
+    chatConfig.variables = mergedVars;
+    finalHasChatConfig = true;
+
+    for (const n of nodes) {
+      if (n.flowNodeType === 'globalVariable') continue;
+      n.inputs = rewriteGlobalVarRefs(n.inputs, gvVarsByNode) as FlowNodeIO[];
+    }
   }
 
   return {
     nodes,
     edges: (dsl.edges ?? []).map((e) => (Array.isArray(e) ? edge(e[0], e[1], e[2]) : e)),
-    chatConfig: hasChatConfig ? structuredClone(dsl.chatConfig!) : { variables: [], entryPoints: [] },
-    hasChatConfig,
+    chatConfig,
+    hasChatConfig: finalHasChatConfig,
     native: false,
   };
 }

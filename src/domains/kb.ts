@@ -14,6 +14,14 @@ import { emitProgress } from '../core/output.ts';
 import { resolveAccount } from '../infra/account.ts';
 import { sleep } from '../infra/browser.ts';
 import { FastGPTClient } from '../infra/client.ts';
+import {
+  FOLDER_DEFAULT_AVATAR,
+  assertNoFolderCycle,
+  collectTargetIds,
+  listAllDatasetsWithPaths,
+  resolveKbFolderTarget,
+  type ResolvedFolder,
+} from '../infra/folders.ts';
 
 const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|bmp)$/i;
 const TABLE_EXT_RE = /\.(csv|xlsx?)$/i;
@@ -692,16 +700,17 @@ export function registerKbDomain(): void {
   defineCommand({
     name: 'kb ls',
     domain: 'kb',
-    summary: '列出知识库（--all 递归文件夹，--search 关键词筛选，与 wf ls 对称）',
+    summary: '列出知识库与文件夹（支持 --parent <路径|id> / --all 递归与 --search 关键词筛选，返回 datasets 与 folders）',
     flags: z.object({
-      all: z.boolean().default(false).describe('递归下钻所有文件夹'),
-      parent: z.string().optional().describe('只看指定文件夹下'),
+      all: z.boolean().default(false).describe('递归下钻指定目录或全部文件夹'),
+      parent: z.string().optional().describe('只看指定文件夹下（支持路径如 "生产使用"、folderId 或 "/"）'),
       search: z.string().optional().describe('名称子串搜索'),
     }),
+    examples: ['fastgpt kb ls', 'fastgpt kb ls --parent 生产使用', 'fastgpt kb ls --all --search 制度'],
     async run({ flags, global }) {
       const acc = resolveAccount(global.account);
       const client = new FastGPTClient(acc.home);
-      type DatasetRow = { _id: string; name: string; type: string; parentId?: string | null };
+      type DatasetRow = { _id: string; name: string; type: string; intro?: string; parentId?: string | null };
       const fetchLevel = async (parentId: string | null, searchKey?: string): Promise<DatasetRow[]> => {
         const raw = await client.post<DatasetRow[] | { list?: DatasetRow[] }>(
           '/api/core/dataset/list',
@@ -714,15 +723,27 @@ export function registerKbDomain(): void {
         return Array.isArray(raw) ? raw : raw?.list ?? [];
       };
 
-      const collected: Array<{ id: string; name: string; type: string; parentId: string | null; path: string }> = [];
-      if (!flags.all || flags.parent) {
-        const list = await fetchLevel(flags.parent ?? null, flags.search);
+      const startFolder = flags.parent !== undefined ? await resolveKbFolderTarget(client, flags.parent) : null;
+      const startParentId = startFolder?.id ?? null;
+      const startPrefix = startFolder?.id ? startFolder.path : '';
+
+      const collected: Array<{ id: string; name: string; type: string; intro?: string; parentId: string | null; path: string }> = [];
+      if (!flags.all) {
+        const list = await fetchLevel(startParentId, flags.search);
         for (const d of list) {
-          collected.push({ id: d._id, name: d.name, type: d.type, parentId: d.parentId ?? null, path: d.name });
+          const fullPath = startPrefix ? `${startPrefix}/${d.name}` : d.name;
+          collected.push({
+            id: d._id,
+            name: d.name,
+            type: d.type,
+            ...(d.intro ? { intro: d.intro } : {}),
+            parentId: d.parentId ?? null,
+            path: fullPath,
+          });
         }
       } else {
         // 与 wf ls --all 对齐：BFS 递归遍历所有知识库文件夹
-        const queue: Array<{ parentId: string | null; prefix: string }> = [{ parentId: null, prefix: '' }];
+        const queue: Array<{ parentId: string | null; prefix: string }> = [{ parentId: startParentId, prefix: startPrefix }];
         const visited = new Set<string>();
         while (queue.length > 0) {
           const cur = queue.shift()!;
@@ -735,15 +756,178 @@ export function registerKbDomain(): void {
               queue.push({ parentId: d._id, prefix: fullPath });
             }
             if (flags.search && !fullPath.toLowerCase().includes(flags.search.toLowerCase())) continue;
-            collected.push({ id: d._id, name: d.name, type: d.type, parentId: d.parentId ?? null, path: fullPath });
+            collected.push({
+              id: d._id,
+              name: d.name,
+              type: d.type,
+              ...(d.intro ? { intro: d.intro } : {}),
+              parentId: d.parentId ?? null,
+              path: fullPath,
+            });
           }
         }
       }
 
+      const folders = collected.filter((d) => d.type === 'folder');
       return {
         ok: true,
+        ...(startFolder ? { parent: startFolder.path } : {}),
         total: collected.length,
+        folderCount: folders.length,
         datasets: collected,
+        folders,
+      };
+    },
+  });
+
+  defineCommand({
+    name: 'kb mkdir',
+    domain: 'kb',
+    summary: '新建知识库文件夹（自动补齐必填 intro 与官方文件夹图标，支持 --parent 嵌套创建）',
+    mutating: true,
+    positionals: [{ name: 'name', required: true, desc: '文件夹名称' }],
+    flags: z.object({
+      parent: z.string().optional().describe('父文件夹（支持路径、folderId 或 "/"）'),
+      intro: z.string().optional().describe('文件夹简介（默认空串）'),
+      avatar: z.string().optional().describe('图标路径（默认 /imgs/files/folder.svg）'),
+    }),
+    examples: ['fastgpt kb mkdir 生产使用', 'fastgpt kb mkdir 合同库 --parent 生产使用'],
+    async run({ args, flags, global }) {
+      const name = String(args.name ?? '').trim();
+      if (!name) {
+        throw cliError('missing_argument', { message: '文件夹名称不能为空' });
+      }
+      const acc = resolveAccount(global.account);
+      const client = new FastGPTClient(acc.home);
+      let resolvedParent: ResolvedFolder | null = null;
+      if (flags.parent !== undefined) {
+        resolvedParent = await resolveKbFolderTarget(client, flags.parent);
+      }
+      const avatar = flags.avatar || FOLDER_DEFAULT_AVATAR;
+      const parentId = resolvedParent?.id ?? null;
+      const id = await client.post<string>(
+        '/api/core/dataset/create',
+        {
+          name,
+          type: 'folder',
+          intro: flags.intro ?? '',
+          avatar,
+          parentId,
+        },
+        { retries: 0 },
+      );
+      const fullPath = resolvedParent?.id ? `${resolvedParent.path}/${name}` : name;
+      return {
+        ok: true,
+        id,
+        kbId: id,
+        name,
+        type: 'folder',
+        avatar,
+        parentId,
+        path: fullPath,
+      };
+    },
+  });
+
+  defineCommand({
+    name: 'kb mv',
+    domain: 'kb',
+    summary: '移动单个或批量知识库/文件夹到目标目录（支持路径、folderId、"/" 移回根目录）',
+    mutating: true,
+    positionals: [
+      { name: 'kbId', required: false, desc: '单个知识库或文件夹 ID（批量移动时可省略，改用 --ids 或 --ids-file）' },
+    ],
+    flags: z.object({
+      to: z.string().describe('目标文件夹（支持路径如 "生产使用"、folderId，或 "/" 移回根目录）'),
+      ids: z.string().optional().describe('批量移动的 ID 列表（逗号或空白分隔）'),
+      'ids-file': z.string().optional().describe('从文件读取待移动 ID 列表（每行一个）'),
+      'dry-run': z.boolean().default(false).describe('仅校验并预览移动计划，不落库'),
+    }),
+    examples: [
+      'fastgpt kb mv 67... --to 生产使用',
+      'fastgpt kb mv --ids id1,id2 --to 待删除',
+      'fastgpt kb mv 67... --to /',
+    ],
+    async run({ args, flags, global }) {
+      const targetIds = collectTargetIds({
+        single: args.kbId ? String(args.kbId) : undefined,
+        ids: flags.ids,
+        idsFile: flags['ids-file'],
+      });
+      if (targetIds.length === 0) {
+        throw cliError('missing_argument', {
+          message: '请传入待移动的知识库/文件夹 ID，或使用 --ids / --ids-file',
+          hint: '示例：fastgpt kb mv <kbId> --to 生产使用',
+        });
+      }
+
+      const acc = resolveAccount(global.account);
+      const client = new FastGPTClient(acc.home);
+      const all = await listAllDatasetsWithPaths(client);
+      const byId = new Map(all.map((d) => [d.id, d]));
+      const dest = await resolveKbFolderTarget(client, flags.to, { preloaded: all });
+
+      const items = targetIds.map((id) => {
+        const entry = byId.get(id);
+        if (!entry) {
+          throw cliError('dataset_not_found', {
+            message: `未找到知识库或文件夹 ID："${id}"`,
+            hint: '运行 fastgpt kb ls --all 查看已有知识库与文件夹 ID',
+            nextCommand: 'fastgpt kb ls --all',
+          });
+        }
+        if (entry.type === 'folder') {
+          assertNoFolderCycle(entry.id, dest.id, byId);
+        }
+        return entry;
+      });
+
+      const planned = items.map((item) => ({
+        id: item.id,
+        name: item.name,
+        type: item.type,
+        fromPath: item.path,
+        toPath: dest.id ? `${dest.path}/${item.name}` : item.name,
+        parentId: dest.id,
+      }));
+
+      if (flags['dry-run']) {
+        return {
+          ok: true,
+          dryRun: true,
+          to: dest,
+          count: planned.length,
+          planned,
+        };
+      }
+
+      for (const item of items) {
+        await client.put('/api/core/dataset/update', {
+          id: item.id,
+          parentId: dest.id,
+        });
+      }
+
+      const after = await listAllDatasetsWithPaths(client);
+      const afterById = new Map(after.map((d) => [d.id, d]));
+      const moved = items.map((item) => {
+        const cur = afterById.get(item.id);
+        return {
+          id: item.id,
+          name: item.name,
+          type: item.type,
+          fromPath: item.path,
+          toPath: cur?.path ?? (dest.id ? `${dest.path}/${item.name}` : item.name),
+          parentId: cur?.parentId ?? dest.id,
+        };
+      });
+
+      return {
+        ok: true,
+        to: dest,
+        movedCount: moved.length,
+        moved,
       };
     },
   });
@@ -764,7 +948,7 @@ export function registerKbDomain(): void {
   defineCommand({
     name: 'kb create',
     domain: 'kb',
-    summary: '新建知识库或文件夹',
+    summary: '新建知识库或文件夹（支持 --parent 路径/ID，自动补齐必填 intro 与文件夹默认图标）',
     mutating: true,
     flags: z.object({
       name: z.string().describe('知识库名称'),
@@ -772,24 +956,49 @@ export function registerKbDomain(): void {
         .enum(['dataset', 'folder', 'websiteDataset', 'apiDataset', 'feishu', 'yuque', 'dingtalk', 'externalFile'])
         .default('dataset')
         .describe('知识库类型'),
-      parent: z.string().optional().describe('父文件夹 ID'),
-      intro: z.string().optional().describe('简介'),
+      parent: z.string().optional().describe('父文件夹（支持路径如 "生产使用"、folderId 或 "/"）'),
+      intro: z.string().optional().describe('简介（默认空串）'),
+      avatar: z.string().optional().describe('图标路径（文件夹默认 /imgs/files/folder.svg）'),
       'vector-model': z.string().optional().describe('向量模型名'),
       'agent-model': z.string().optional().describe('文本理解模型名'),
     }),
-    examples: ['fastgpt kb create --name 合同制度库', 'fastgpt kb create --name 法务目录 --type folder'],
+    examples: [
+      'fastgpt kb create --name 合同制度库 --parent 生产使用',
+      'fastgpt kb create --name 法务目录 --type folder',
+    ],
     async run({ flags, global }) {
       const acc = resolveAccount(global.account);
       const client = new FastGPTClient(acc.home);
-      const id = await client.post<string>('/api/core/dataset/create', {
+      let resolvedParent: ResolvedFolder | null = null;
+      if (flags.parent !== undefined) {
+        resolvedParent = await resolveKbFolderTarget(client, flags.parent);
+      }
+      const parentId = resolvedParent?.id ?? null;
+      const avatar = flags.type === 'folder' ? flags.avatar || FOLDER_DEFAULT_AVATAR : flags.avatar;
+      const id = await client.post<string>(
+        '/api/core/dataset/create',
+        {
+          name: flags.name,
+          type: flags.type,
+          intro: flags.intro ?? '',
+          parentId,
+          ...(avatar ? { avatar } : {}),
+          ...(flags['vector-model'] ? { vectorModel: flags['vector-model'] } : {}),
+          ...(flags['agent-model'] ? { agentModel: flags['agent-model'] } : {}),
+        },
+        { retries: 0 },
+      );
+      const fullPath = resolvedParent?.id ? `${resolvedParent.path}/${flags.name}` : flags.name;
+      return {
+        ok: true,
+        id,
+        kbId: id,
         name: flags.name,
         type: flags.type,
-        ...(flags.parent ? { parentId: flags.parent } : {}),
-        ...(flags.intro ? { intro: flags.intro } : {}),
-        ...(flags['vector-model'] ? { vectorModel: flags['vector-model'] } : {}),
-        ...(flags['agent-model'] ? { agentModel: flags['agent-model'] } : {}),
-      });
-      return { ok: true, kbId: id, name: flags.name, type: flags.type };
+        parentId,
+        path: fullPath,
+        ...(avatar ? { avatar } : {}),
+      };
     },
   });
 
