@@ -2,14 +2,29 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, test } from 'bun:test';
-import { diffWorkflow, stripUiNoise, validateCronConfig, validateWorkflow } from '../src/dsl/validate.ts';
-import { buildFromDsl, edge, type FlowNode } from '../src/dsl/nodes.ts';
+import {
+  buildPushChangeSummary,
+  detectDraftPublishDivergence,
+  diffWorkflow,
+  stripUiNoise,
+  validateCronConfig,
+  validateWorkflow,
+} from '../src/dsl/validate.ts';
+import { buildFromDsl, edge, getNodeSchema, normalizeMultiRefList, type FlowNode } from '../src/dsl/nodes.ts';
 import { applyScheduleFlags, inferAppType } from '../src/domains/wf.ts';
 import { classifyLogOutcome, collectFailedTraceNodes, executeAppOnce, extractAnswerText, extractPluginOutput, parseJsonVars } from '../src/domains/run.ts';
-import { coerceTagValue, parseTagPairs, resolveTagPayload, type DatasetTagMeta } from '../src/domains/kb.ts';
+import { coerceTagValue, parseTagOptionsList, parseTagPairs, resolveTagPayload, type DatasetTagMeta } from '../src/domains/kb.ts';
+import { extractModelList } from '../src/domains/env.ts';
 import { appendJsonl, loadBatchTasks, loadCompletedIds, runConcurrentBatch } from '../src/infra/batch.ts';
 import { FastGPTClient, isTransientNetworkError } from '../src/infra/client.ts';
-import { evaluateCanvasNodeSnapshot } from '../src/infra/ui-check.ts';
+import {
+  calcCanvasFingerprint,
+  evaluateCanvasNodeSnapshot,
+  extractValidationToasts,
+  mergeUiOffenders,
+  runUiCanvasCheck,
+} from '../src/infra/ui-check.ts';
+import { pickChrome } from '../src/infra/browser.ts';
 import {
   buildHttpToolItem,
   extractToolSetMeta,
@@ -1526,4 +1541,699 @@ describe('本轮 Bug 修复与 R2 新功能回归测试 (A21–A28 / R2)', () =>
       }
     }
   });
+});
+
+describe('2026-12-09/10 新上报问题回归测试 (A42–A56)', () => {
+  const runCli = async (args: string[], env: Record<string, string> = {}) => {
+    const proc = Bun.spawn(['bun', 'src/index.ts', ...args], {
+      stdout: 'pipe',
+      stderr: 'pipe',
+      env: { ...process.env, FASTGPT_ACCOUNT: '', FASTGPT_BASE: '', ...env },
+    });
+    const [stdoutRaw, stderrRaw, exitCode] = await Promise.all([
+      new Response(proc.stdout).text(),
+      new Response(proc.stderr).text(),
+      proc.exited,
+    ]);
+    const stdout = stdoutRaw.trim();
+    return {
+      exitCode,
+      stdout,
+      stderr: stderrRaw.trim(),
+      json: stdout ? JSON.parse(stdout) : null,
+    };
+  };
+
+  test('A42/A44/A45/A47: kb tag create --dry-run 不写库、--options 自动补 update、update/rm 完整闭环与 kb get summary 修正', async () => {
+    expect(parseTagOptionsList('群聊, 单聊, 群聊')).toEqual(['群聊', '单聊']);
+    expect(parseTagOptionsList('["A","B","A"]')).toEqual(['A', 'B']);
+    expect(parseTagOptionsList('')).toEqual([]);
+    expect(parseTagOptionsList(undefined)).toBeUndefined();
+
+    const calls: Array<{ method: string; path: string; query: string; body?: any }> = [];
+    const tags: Array<{ _id: string; tag: string; tagType: string; options: string[] }> = [];
+
+    const server = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        const url = new URL(req.url);
+        const body = req.method === 'POST' || req.method === 'PUT' ? await req.json().catch(() => ({})) : undefined;
+        calls.push({ method: req.method, path: url.pathname, query: url.search, body });
+
+        if (url.pathname === '/api/proApi/core/dataset/tag/getAllTags') {
+          return Response.json({ code: 200, data: { list: tags } });
+        }
+        if (url.pathname === '/api/proApi/core/dataset/tag/create') {
+          const id = `tag_${tags.length + 1}`;
+          // 模拟真实服务端忽略 create 时的 options
+          tags.push({ _id: id, tag: body.tag, tagType: body.tagType, options: [] });
+          return Response.json({ code: 200, data: id });
+        }
+        if (url.pathname === '/api/proApi/core/dataset/tag/update') {
+          const hit = tags.find((t) => t._id === body.tagId);
+          if (!hit) return Response.json({ code: 500, message: 'not found' });
+          if (typeof body.tag !== 'string' || !body.tag) {
+            return Response.json({ code: 500, message: 'zodError: expected string at tag' });
+          }
+          hit.tag = body.tag;
+          if (Array.isArray(body.options)) hit.options = body.options;
+          return Response.json({ code: 200, data: null });
+        }
+        if (url.pathname === '/api/proApi/core/dataset/tag/delete') {
+          const id = url.searchParams.get('id');
+          const idx = tags.findIndex((t) => t._id === id);
+          if (idx >= 0) tags.splice(idx, 1);
+          return Response.json({ code: 200, data: null });
+        }
+        return Response.json({ code: 200, data: {} });
+      },
+    });
+
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'fgpt-a42-'));
+    try {
+      const client = new FastGPTClient(tmpHome);
+      client.saveConfig({ base: `http://127.0.0.1:${server.port}` });
+      fs.writeFileSync(path.join(tmpHome, 'cookies.json'), JSON.stringify({ fastgpt_token: 'mock' }));
+      const env = { FASTGPT_HOME: tmpHome };
+
+      // A42: --dry-run 绝不写库
+      const dryCreate = await runCli(
+        ['kb', 'tag', 'create', 'kb_1', '--tag', '__dryrun_test', '--type', 'array', '--options', '甲,乙', '--dry-run'],
+        env,
+      );
+      expect(dryCreate.exitCode).toBe(0);
+      expect(dryCreate.json.dryRun).toBe(true);
+      expect(dryCreate.json.request.path).toBe('/api/proApi/core/dataset/tag/create');
+      expect(dryCreate.json.followUpUpdate.body.options).toEqual(['甲', '乙']);
+      expect(calls.length).toBe(0);
+      expect(tags.length).toBe(0);
+
+      // A45: create --options 自动先 create 再追发 update 补齐 options
+      const created = await runCli(
+        ['kb', 'tag', 'create', 'kb_1', '--tag', '会话类型', '--type', 'array', '--options', '群聊,单聊,本地文件'],
+        env,
+      );
+      expect(created.exitCode).toBe(0);
+      expect(created.json.tagId).toBe('tag_1');
+      expect(created.json.options).toEqual(['群聊', '单聊', '本地文件']);
+      expect(tags[0]?.options).toEqual(['群聊', '单聊', '本地文件']);
+
+      // A44: update 只改 --options 时自动带回原维度名 tag，防止服务端 zod 报错
+      const updatedOpts = await runCli(['kb', 'tag', 'update', 'kb_1', '--tag', '会话类型', '--options', '群聊,单聊'], env);
+      expect(updatedOpts.exitCode).toBe(0);
+      expect(updatedOpts.json.tag).toBe('会话类型');
+      expect(updatedOpts.json.options).toEqual(['群聊', '单聊']);
+
+      // A44: update 改名 + --dry-run 不写库
+      const dryUpdate = await runCli(['kb', 'tag', 'update', 'kb_1', '--tag', '会话类型', '--rename', '来源类型', '--dry-run'], env);
+      expect(dryUpdate.exitCode).toBe(0);
+      expect(dryUpdate.json.dryRun).toBe(true);
+      expect(tags[0]?.tag).toBe('会话类型');
+
+      const renamed = await runCli(['kb', 'tag', 'update', 'kb_1', '--tag', '会话类型', '--rename', '来源类型'], env);
+      expect(renamed.exitCode).toBe(0);
+      expect(renamed.json.tag).toBe('来源类型');
+
+      // A44: rm 默认 dryRun 防误删，加 --confirm 用 query 参数 datasetId + id 删除
+      const dryRm = await runCli(['kb', 'tag', 'rm', 'kb_1', '--tag', '来源类型'], env);
+      expect(dryRm.exitCode).toBe(0);
+      expect(dryRm.json.dryRun).toBe(true);
+      expect(tags.length).toBe(1);
+
+      const realRm = await runCli(['kb', 'tag', 'rm', 'kb_1', '--tag', '来源类型', '--confirm'], env);
+      expect(realRm.exitCode).toBe(0);
+      expect(realRm.json.deletedTag.tagId).toBe('tag_1');
+      expect(tags.length).toBe(0);
+      const delCall = calls.find((c) => c.method === 'DELETE');
+      expect(delCall?.query).toContain('datasetId=kb_1');
+      expect(delCall?.query).toContain('id=tag_1');
+
+      // A47: kb get summary 不再虚报“分块设置”
+      const descKbGet = await runCli(['describe', 'kb', 'get'], env);
+      expect(descKbGet.exitCode).toBe(0);
+      expect(descKbGet.json.summary).not.toContain('分块设置');
+    } finally {
+      server.stop(true);
+      fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
+
+  test('A43: status 默认轻量校验 tokenLogin，精准识别 valid / expired / offline', async () => {
+    let mode: 'valid' | 'expired' = 'valid';
+    let hits = 0;
+    const server = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === '/api/support/user/account/tokenLogin') {
+          hits++;
+          if (mode === 'expired') {
+            return Response.json({ code: 401, statusText: 'unAuthorization', message: '未登录或登录已失效' });
+          }
+          return Response.json({ code: 200, data: { _id: 'u_1', username: 'tester' } });
+        }
+        return Response.json({ code: 200, data: {} });
+      },
+    });
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'fgpt-a43-'));
+    try {
+      const client = new FastGPTClient(tmpHome);
+      client.saveConfig({ base: `http://127.0.0.1:${server.port}` });
+      fs.writeFileSync(path.join(tmpHome, 'cookies.json'), JSON.stringify({ fastgpt_token: 'tok' }));
+      const env = { FASTGPT_HOME: tmpHome };
+
+      const okRes = await runCli(['status'], env);
+      expect(okRes.exitCode).toBe(0);
+      expect(okRes.json.service.loginState).toBe('valid');
+      expect(okRes.json.service.loggedIn).toBe(true);
+      expect(okRes.json.why).toBe('环境已就绪');
+
+      mode = 'expired';
+      const expRes = await runCli(['status'], env);
+      expect(expRes.exitCode).toBe(0);
+      expect(expRes.json.service.loginState).toBe('expired');
+      expect(expRes.json.service.loggedIn).toBe(false);
+      expect(expRes.json.why).toContain('失效');
+
+      const hitsBeforeOffline = hits;
+      const offRes = await runCli(['status', '--offline'], env);
+      expect(offRes.exitCode).toBe(0);
+      expect(offRes.json.service.loginState).toBe('unchecked');
+      expect(hits).toBe(hitsBeforeOffline);
+    } finally {
+      server.stop(true);
+      fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
+
+  test('A46: run logs --final-only 剔除重试后成功记录，并递归采集插件子链路错误与 run trace 同口径', async () => {
+    expect(classifyLogOutcome({ answerText: '正常完成', errorCount: 1, failedNodeCount: 0, finalOnly: true })).toBe('ok');
+    expect(classifyLogOutcome({ answerText: '残缺', errorCount: 1, failedNodeCount: 1, finalOnly: true })).toBe('partial_with_error');
+    expect(classifyLogOutcome({ answerText: '', errorCount: 0, failedNodeCount: 0, finalOnly: true })).toBe('empty_failed');
+
+    const server = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === '/api/core/app/logs/list') {
+          return Response.json({
+            code: 200,
+            data: {
+              total: 3,
+              list: [
+                { chatId: 'c_recovered', title: '重试后成功', source: 'api', errorCount: 1, updateTime: '2026-12-10' },
+                { chatId: 'c_child_err', title: '插件子链路报错', source: 'api', errorCount: 1, updateTime: '2026-12-10' },
+                { chatId: 'c_empty', title: '零产出失败', source: 'api', errorCount: 0, updateTime: '2026-12-10' },
+              ],
+            },
+          });
+        }
+        if (url.pathname === '/api/core/chat/record/getRecords_v2') {
+          const body = (await req.json()) as { chatId: string };
+          if (body.chatId === 'c_recovered') {
+            return Response.json({ code: 200, data: { list: [{ obj: 'AI', dataId: 'd_rec', value: '重试成功输出' }] } });
+          }
+          if (body.chatId === 'c_child_err') {
+            return Response.json({ code: 200, data: { list: [{ obj: 'AI', dataId: 'd_child', value: '部分产出' }] } });
+          }
+          return Response.json({ code: 200, data: { list: [{ obj: 'AI', dataId: 'd_empty', value: '' }] } });
+        }
+        if (url.pathname === '/api/core/chat/record/getResData') {
+          const dataId = url.searchParams.get('dataId');
+          if (dataId === 'd_rec') {
+            return Response.json({ code: 200, data: [{ nodeId: 'n1', moduleName: 'HTTP', runningTime: 0.2 }] });
+          }
+          if (dataId === 'd_child') {
+            return Response.json({
+              code: 200,
+              data: [
+                {
+                  nodeId: 'n_plug',
+                  moduleName: '插件',
+                  childrenResponses: [{ nodeId: 'n_sub', moduleName: '子HTTP', errorText: '502 Bad Gateway' }],
+                },
+              ],
+            });
+          }
+          return Response.json({ code: 200, data: [{ nodeId: 'n_s', moduleName: '流程开始' }] });
+        }
+        return Response.json({ code: 200, data: {} });
+      },
+    });
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'fgpt-a46-'));
+    try {
+      const client = new FastGPTClient(tmpHome);
+      client.saveConfig({ base: `http://127.0.0.1:${server.port}` });
+      fs.writeFileSync(path.join(tmpHome, 'cookies.json'), JSON.stringify({ fastgpt_token: 'mock' }));
+      const env = { FASTGPT_HOME: tmpHome };
+
+      const traceAll = await runCli(['run', 'logs', 'app_1', '--trace'], env);
+      expect(traceAll.exitCode).toBe(0);
+      const recRow = traceAll.json.list.find((r: any) => r.chatId === 'c_recovered');
+      expect(recRow.errorCount).toBe(1);
+      expect(recRow.finalFailures).toBe(0);
+      expect(recRow.recoveredAfterError).toBe(true);
+      expect(recRow.outcome).toBe('ok');
+
+      const childRow = traceAll.json.list.find((r: any) => r.chatId === 'c_child_err');
+      expect(childRow.finalFailures).toBe(1);
+      expect(childRow.outcome).toBe('partial_with_error');
+
+      const finalOnly = await runCli(['run', 'logs', 'app_1', '--error', '--final-only'], env);
+      expect(finalOnly.exitCode).toBe(0);
+      expect(finalOnly.json.list.map((r: any) => r.chatId)).toEqual(['c_child_err', 'c_empty']);
+    } finally {
+      server.stop(true);
+      fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
+
+  test('A54: env model ls 兼容 { models, providers } 对象包装与直接数组，异常结构报 api_error 而非 TypeError', async () => {
+    expect(extractModelList([{ name: 'a', type: 'llm' }]).models.length).toBe(1);
+    const wrapped = extractModelList({ models: [{ name: 'qwen4-max', type: 'llm', provider: 'Qwen' }], providers: [{ provider: 'Qwen' }] });
+    expect(wrapped.models.length).toBe(1);
+    expect(wrapped.providerCount).toBe(1);
+    expect(() => extractModelList({ foo: 'bar' })).toThrow(CliError);
+
+    const server = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === '/api/core/ai/model/list') {
+          return Response.json({
+            code: 200,
+            data: {
+              models: [
+                { name: 'qwen4-max', provider: 'Qwen', type: 'llm' },
+                { name: 'bge-m3', provider: 'BAAI', type: 'embedding' },
+              ],
+              providers: [{ provider: 'Qwen' }, { provider: 'BAAI' }],
+            },
+          });
+        }
+        return Response.json({ code: 200, data: {} });
+      },
+    });
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'fgpt-a54-'));
+    try {
+      const client = new FastGPTClient(tmpHome);
+      client.saveConfig({ base: `http://127.0.0.1:${server.port}` });
+      fs.writeFileSync(path.join(tmpHome, 'cookies.json'), JSON.stringify({ fastgpt_token: 'mock' }));
+      const res = await runCli(['env', 'model', 'ls', '--type', 'llm', '--name', 'qwen'], { FASTGPT_HOME: tmpHome });
+      expect(res.exitCode).toBe(0);
+      expect(res.json.total).toBe(1);
+      expect(res.json.providerCount).toBe(2);
+      expect(res.json.models[0].name).toBe('qwen4-max');
+    } finally {
+      server.stop(true);
+      fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
+
+  test('A52: validateWorkflow 双向对齐 selectedType 与 value 类型，并拦截仅支持 reference 填字符串常量', () => {
+    // 1. 复现 A52 现场：userChatInput 缺失 selectedType，renderTypeList=["reference","textarea"]，value 为字符串模板 → 自动补齐 textarea
+    const nodes1: FlowNode[] = [
+      {
+        nodeId: 'n_start',
+        name: '流程开始',
+        flowNodeType: 'workflowStart',
+        position: { x: 0, y: 0 },
+        inputs: [],
+        outputs: [{ id: 'userChatInput', key: 'userChatInput', valueType: 'string', type: 'static' }],
+      },
+      {
+        nodeId: 'genChunk',
+        name: '生成标准视频知识分块',
+        flowNodeType: 'chatNode',
+        position: { x: 300, y: 0 },
+        inputs: [
+          { key: 'modelId', valueType: 'string', renderTypeList: ['selectLLMModel', 'reference'], required: true, value: '6a997b9fedaae05e18a0a4ce' },
+          {
+            key: 'userChatInput',
+            renderTypeList: ['reference', 'textarea'],
+            valueType: 'string',
+            required: true,
+            value: '## 视频直链\n{{$n_start.userChatInput$}}',
+          },
+        ],
+        outputs: [{ id: 'answerText', key: 'answerText', valueType: 'string', type: 'static' }],
+      },
+    ];
+    const r1 = validateWorkflow(nodes1, [edge('n_start', 'genChunk')]);
+    expect(r1.ok).toBe(true);
+    const fixedInput = r1.nodes[1]!.inputs.find((i) => i.key === 'userChatInput')!;
+    expect(fixedInput.selectedType).toBe('textarea');
+    expect(r1.autoFixed.some((f) => f.where === 'genChunk.userChatInput.selectedType' && f.to === 'textarea')).toBe(true);
+
+    // 2. 反向：value 为引用数组，但 selectedType 误写为 textarea → 自动修正为 reference
+    const nodes2 = structuredClone(nodes1);
+    const uci2 = nodes2[1]!.inputs.find((i) => i.key === 'userChatInput')!;
+    uci2.selectedType = 'textarea';
+    uci2.value = ['n_start', 'userChatInput'];
+    const r2 = validateWorkflow(nodes2, [edge('n_start', 'genChunk')]);
+    expect(r2.ok).toBe(true);
+    expect(r2.nodes[1]!.inputs.find((i) => i.key === 'userChatInput')!.selectedType).toBe('reference');
+
+    // 3. 仅支持 reference 的输入填字符串常量 → 阻塞报错 selected_type_value_mismatch
+    const nodes3 = structuredClone(nodes1);
+    nodes3[1]!.inputs.push({
+      key: 'quoteQA',
+      valueType: 'datasetQuote',
+      renderTypeList: ['reference'],
+      selectedType: 'reference',
+      value: '硬编码字符串',
+    });
+    const r3 = validateWorkflow(nodes3, [edge('n_start', 'genChunk')]);
+    expect(r3.ok).toBe(false);
+    expect(r3.issues.some((i) => i.code === 'selected_type_value_mismatch' && i.where === 'genChunk.quoteQA')).toBe(true);
+  });
+
+  test('A55: chat 简写 DSL 支持 vision/video/audio/extractFiles 与 fileUrlList（单/多引用规范化）', () => {
+    expect(normalizeMultiRefList('n_start:userFiles')).toEqual([['n_start', 'userFiles']]);
+    expect(normalizeMultiRefList(['n_start', 'userFiles'])).toEqual([['n_start', 'userFiles']]);
+    expect(normalizeMultiRefList(['n_start:userFiles', 'n_ext:videoFiles'])).toEqual([
+      ['n_start', 'userFiles'],
+      ['n_ext', 'videoFiles'],
+    ]);
+
+    const schema = getNodeSchema('chat');
+    const opt = schema.optionalFields as Record<string, string>;
+    expect(opt.vision).toBeDefined();
+    expect(opt.video).toBeDefined();
+    expect(opt.audio).toBeDefined();
+    expect(opt.extractFiles).toBeDefined();
+    expect(opt.fileUrlList).toBeDefined();
+
+    const built = buildFromDsl({
+      nodes: [
+        { id: 'n_start', type: 'start', withFiles: true },
+        {
+          id: 'n_chat',
+          type: 'chat',
+          modelId: '6a997b9fedaae05e18a0a4ce',
+          vision: true,
+          video: true,
+          audio: false,
+          extractFiles: true,
+          fileUrlList: ['n_start:userFiles'],
+          userChatInput: 'n_start:userChatInput',
+        },
+      ],
+      edges: [['n_start', 'n_chat']],
+    });
+    const chatInputs = built.nodes[1]!.inputs;
+    expect(chatInputs.find((i) => i.key === 'aiChatVision')?.value).toBe(true);
+    expect(chatInputs.find((i) => i.key === 'aiChatVideo')?.value).toBe(true);
+    expect(chatInputs.find((i) => i.key === 'aiChatAudio')?.value).toBe(false);
+    expect(chatInputs.find((i) => i.key === 'aiChatExtractFiles')?.value).toBe(true);
+    expect(chatInputs.find((i) => i.key === 'fileUrlList')?.value).toEqual([['n_start', 'userFiles']]);
+
+    const lintRes = validateWorkflow(built.nodes, built.edges);
+    expect(lintRes.ok).toBe(true);
+  });
+
+  test('A48/A49/A50/A53/A56: push 防顶层 appId 误覆盖、拦截节点骤减、返回变更摘要、rollback 同步草稿与双态分裂检测', async () => {
+    const modelOld = '6af170080000000000000001';
+    const modelNew = '6af1702e0000000000000002';
+
+    const online4 = buildFromDsl({
+      nodes: [
+        { id: 'n_start', type: 'start' },
+        { id: 'n_chat', type: 'chat', modelId: modelOld, userChatInput: 'n_start:userChatInput' },
+        { id: 'n_code', type: 'code', code: 'function main(){return {x:1};}', outputs: [{ key: 'x', valueType: 'number' }] },
+        { id: 'n_ans', type: 'answer', text: '{{$n_chat.answerText$}}' },
+      ],
+      edges: [['n_start', 'n_chat'], ['n_chat', 'n_code'], ['n_code', 'n_ans']],
+      chatConfig: {
+        variables: [{ key: 'v1' }, { key: 'v2' }],
+        scheduledTriggerConfig: { cronString: '0 */5 * * *', timezone: 'Asia/Shanghai', defaultPrompt: '' },
+      },
+    });
+    const local2 = buildFromDsl({
+      nodes: [
+        { id: 'n_start', type: 'start' },
+        { id: 'n_chat', type: 'chat', modelId: modelNew, userChatInput: 'n_start:userChatInput' },
+      ],
+      edges: [['n_start', 'n_chat']],
+      chatConfig: { variables: [{ key: 'v1' }] },
+    });
+
+    // 纯函数验证 A50 与 A56
+    const changeSum = buildPushChangeSummary(
+      { nodes: online4.nodes, edges: online4.edges, chatConfig: online4.chatConfig },
+      { nodes: local2.nodes, edges: local2.edges, chatConfig: local2.chatConfig },
+    );
+    expect(changeSum.nodeCount).toBe('4 → 2');
+    expect(changeSum.removedNodes).toEqual(['n_code', 'n_ans']);
+    expect(changeSum.modelId).toEqual([{ nodeId: 'n_chat', name: 'AI 对话', from: modelOld, to: modelNew }]);
+    expect(changeSum.variables).toBe('2 → 1');
+    expect(changeSum.variablesRemoved).toEqual(['v2']);
+    expect(changeSum.cron).toContain('0 */5 * * *');
+
+    const divCheck = detectDraftPublishDivergence(
+      { nodes: online4.nodes, edges: online4.edges, chatConfig: online4.chatConfig },
+      { nodes: local2.nodes, edges: local2.edges, chatConfig: local2.chatConfig },
+    );
+    expect(divCheck.diverged).toBe(true);
+    expect(divCheck.draftNodes).toBe(4);
+    expect(divCheck.publishNodes).toBe(2);
+
+    // 端到端 Mock 服务端验证 A48 / A49 / A50 / A53 / A56
+    let draftState = { nodes: online4.nodes, edges: online4.edges, chatConfig: online4.chatConfig };
+    let publishState = { nodes: online4.nodes, edges: online4.edges, chatConfig: online4.chatConfig };
+    let createdCount = 0;
+    const publishCalls: Array<{ isPublish: boolean; autoSave: boolean; versionName: string; nodes: number }> = [];
+    let simulateBrowserRevertAfterPush = false;
+
+    const server = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        const url = new URL(req.url);
+        const body = req.method === 'POST' || req.method === 'PUT' ? await req.json().catch(() => ({})) : undefined;
+        if (url.pathname === '/api/core/app/detail') {
+          return Response.json({
+            code: 200,
+            data: { _id: 'app_orig', name: '原应用', type: 'advanced', publishedVersionId: 'ver_pub', ...draftState },
+          });
+        }
+        if (url.pathname === '/api/core/app/version/latest') {
+          return Response.json({
+            code: 200,
+            data: { versionId: 'ver_pub', versionName: 'v_latest', ...publishState },
+          });
+        }
+        if (url.pathname === '/api/core/app/version/detail') {
+          return Response.json({
+            code: 200,
+            data: { _id: 'ver_old', versionName: '历史9节点版', nodes: online4.nodes, edges: online4.edges, chatConfig: online4.chatConfig },
+          });
+        }
+        if (url.pathname === '/api/core/app/create') {
+          createdCount++;
+          return Response.json({ code: 200, data: `app_new_${createdCount}` });
+        }
+        if (url.pathname === '/api/core/app/version/publish') {
+          const targetId = url.searchParams.get('appId');
+          publishCalls.push({
+            isPublish: Boolean(body.isPublish),
+            autoSave: Boolean(body.autoSave),
+            versionName: String(body.versionName ?? ''),
+            nodes: Array.isArray(body.nodes) ? body.nodes.length : 0,
+          });
+          if (targetId === 'app_orig') {
+            if (body.autoSave && !simulateBrowserRevertAfterPush) {
+              draftState = { nodes: body.nodes, edges: body.edges, chatConfig: body.chatConfig };
+            }
+            if (body.isPublish) {
+              publishState = { nodes: body.nodes, edges: body.edges, chatConfig: body.chatConfig };
+            }
+          }
+          return Response.json({ code: 200, data: null });
+        }
+        return Response.json({ code: 200, data: null });
+      },
+    });
+
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'fgpt-a48-'));
+    const wfFile = path.join(tmpHome, 'wf_with_appid.json');
+    try {
+      const client = new FastGPTClient(tmpHome);
+      client.saveConfig({ base: `http://127.0.0.1:${server.port}` });
+      fs.writeFileSync(path.join(tmpHome, 'cookies.json'), JSON.stringify({ fastgpt_token: 'mock' }));
+      fs.writeFileSync(
+        wfFile,
+        JSON.stringify({ appId: 'app_orig', name: '副本', nodes: local2.nodes, edges: local2.edges, chatConfig: local2.chatConfig }),
+      );
+      const env = { FASTGPT_HOME: tmpHome };
+
+      // A53: 文件含顶层 appId，未传 --app 直接 push → 阻断 ambiguous_push_target，绝不覆盖原应用
+      const blockedAmbiguous = await runCli(['wf', 'push', wfFile, '--name', '新副本'], env);
+      expect(blockedAmbiguous.exitCode).toBe(1);
+      expect(blockedAmbiguous.json.error.subtype).toBe('ambiguous_push_target');
+      expect(publishCalls.length).toBe(0);
+
+      // A53: 加 --new 明确新建独立副本
+      const createdClone = await runCli(['wf', 'push', wfFile, '--new', '--name', '新副本'], env);
+      expect(createdClone.exitCode).toBe(0);
+      expect(createdClone.json.appId).toBe('app_new_1');
+      expect(createdCount).toBe(1);
+
+      // A48: 显式传 --app 更新，但节点从 4 减到 2 且未传 --allow-shrink → 拦截 node_count_decrease
+      const callsBeforeShrink = publishCalls.length;
+      const blockedShrink = await runCli(['wf', 'push', wfFile, '--app', 'app_orig'], env);
+      expect(blockedShrink.exitCode).toBe(2);
+      expect(blockedShrink.json.error.subtype).toBe('node_count_decrease');
+      expect(blockedShrink.json.error.details.onlineNodes).toBe(4);
+      expect(blockedShrink.json.error.details.localNodes).toBe(2);
+      expect(blockedShrink.json.error.details.removed).toEqual(['n_code', 'n_ans']);
+      expect(publishCalls.length).toBe(callsBeforeShrink);
+
+      // A48 + A50 + A56(--verify-draft): 加 --allow-shrink 放行并返回 changes；模拟旧标签覆盖草稿后 --verify-draft 立刻报警
+      simulateBrowserRevertAfterPush = true;
+      const pushed = await runCli(['wf', 'push', wfFile, '--app', 'app_orig', '--allow-shrink', '--clear-cron', '--verify-draft'], env);
+      expect(pushed.exitCode).toBe(0);
+      expect(pushed.json.changes.nodeCount).toBe('4 → 2');
+      expect(pushed.json.changes.modelId[0].to).toBe(modelNew);
+      expect(pushed.json.changes.cron).toContain('(空)');
+      expect(pushed.json.draftVerified).toBe(false);
+      expect(pushed.json.warningCode).toBe('draft_publish_diverged');
+
+      // A56: 此时 draft(4节点) 与 publish(2节点) 已分裂 → wf get 与 wf diff 必须报 draft_publish_diverged
+      const getDraft = await runCli(['wf', 'get', 'app_orig'], env);
+      expect(getDraft.exitCode).toBe(0);
+      expect(getDraft.json.source).toBe('draft');
+      expect(getDraft.json.nodes.length).toBe(4);
+      expect(getDraft.json.draftPublishDiverged).toBe(true);
+      expect(getDraft.json.warningCode).toBe('draft_publish_diverged');
+
+      const getPub = await runCli(['wf', 'get', 'app_orig', '--source', 'publish'], env);
+      expect(getPub.exitCode).toBe(0);
+      expect(getPub.json.source).toBe('publish');
+      expect(getPub.json.nodes.length).toBe(2);
+
+      const onlineFile = path.join(tmpHome, 'online4.json');
+      fs.writeFileSync(onlineFile, JSON.stringify({ nodes: online4.nodes, edges: online4.edges, chatConfig: online4.chatConfig }));
+      const diffDiv = await runCli(['wf', 'diff', 'app_orig', onlineFile], env);
+      expect(diffDiv.exitCode).toBe(0);
+      expect(diffDiv.json.verdict).toBe('clean');
+      expect(diffDiv.json.draftPublishDiverged).toBe(true);
+      expect(diffDiv.json.warningCode).toBe('draft_publish_diverged');
+
+      // A49: wf ver rollback 默认双步回写（先 autoSave:true 再 isPublish:true），同步草稿与发布态
+      simulateBrowserRevertAfterPush = false;
+      publishCalls.length = 0;
+      const rb = await runCli(['wf', 'ver', 'rollback', 'app_orig', 'ver_old', '--confirm'], env);
+      expect(rb.exitCode).toBe(0);
+      expect(rb.json.draftSynced).toBe(true);
+      expect(rb.json.draftNodes).toBe(4);
+      expect(rb.json.publishedNodes).toBe(4);
+      expect(publishCalls.map((c) => `${c.autoSave}:${c.isPublish}`)).toEqual(['true:false', 'false:true']);
+
+      // --no-sync-draft 仅回滚发布版
+      publishCalls.length = 0;
+      const rbNoSync = await runCli(['wf', 'ver', 'rollback', 'app_orig', 'ver_old', '--confirm', '--no-sync-draft'], env);
+      expect(rbNoSync.exitCode).toBe(0);
+      expect(rbNoSync.json.draftSynced).toBe(false);
+      expect(publishCalls.map((c) => `${c.autoSave}:${c.isPublish}`)).toEqual(['false:true']);
+    } finally {
+      server.stop(true);
+      fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
+
+  test('A51: wf ui 点击「运行」捕获前端校验 Toast 与新增红框（纯函数 + 本地仿真画布真浏览器验证）', async () => {
+    const toasts = extractValidationToasts([
+      '保存成功',
+      '工作流校验失败，请检查是否缺失、缺值，连线是否正常\n「生成标准视频知识分块」需填写必填项 用户问题',
+    ]);
+    expect(toasts).toEqual(['工作流校验失败，请检查是否缺失、缺值，连线是否正常 | 「生成标准视频知识分块」需填写必填项 用户问题']);
+
+    const merged = mergeUiOffenders(
+      [{ nodeId: 'n1', title: '节点1', issues: ['旧错误'] }],
+      [
+        { nodeId: 'n1', title: '节点1', issues: ['旧错误', '节点存在 1 处红色错误边框/轮廓'] },
+        { nodeId: 'genChunk', title: '生成标准视频知识分块', issues: ['节点存在 1 处红色错误边框/轮廓'] },
+      ],
+    );
+    expect(merged.length).toBe(2);
+    expect(merged[0]?.issues.length).toBe(2);
+
+    const fp1 = calcCanvasFingerprint('app_x', [{ nodeId: 'n1', name: 'A', flowNodeType: 'chatNode', position: { x: 0, y: 0 }, inputs: [{ key: 'userChatInput', valueType: 'string', value: '' }], outputs: [] }], []);
+    const fp2 = calcCanvasFingerprint('app_x', [{ nodeId: 'n1', name: 'A', flowNodeType: 'chatNode', position: { x: 0, y: 0 }, inputs: [{ key: 'userChatInput', valueType: 'string', value: 'hi' }], outputs: [] }], []);
+    expect(fp1).not.toBe(fp2);
+
+    // 若本机已安装 Chrome，用本地仿真画布端到端验证“关闭引导层 → 点击「运行」→ 捕获 Toast 与新增红框”
+    if (!pickChrome()) return;
+
+    const html = `<!doctype html><html><body>
+      <header style="position:fixed;top:12px;left:0;right:0;height:40px;">
+        <button id="runBtn" style="position:fixed;top:16px;right:120px;width:80px;height:32px;">运行</button>
+      </header>
+      <div id="guide" style="position:fixed;top:80px;left:80px;">
+        <button id="guideBtn" onclick="document.getElementById('guide').remove()">知道了</button>
+      </div>
+      <div class="react-flow__node" data-id="genChunk" style="margin-top:120px;border:1px solid rgb(200,200,200);">
+        <div>生成标准视频知识分块</div>
+        <div>用户问题</div>
+        <div>选择引用变量</div>
+      </div>
+      <script>
+        document.getElementById('runBtn').addEventListener('click', () => {
+          const node = document.querySelector('[data-id="genChunk"]');
+          node.style.border = '2px solid rgb(229, 62, 62)';
+          const toast = document.createElement('div');
+          toast.setAttribute('role', 'alert');
+          toast.className = 'chakra-toast';
+          toast.innerText = '工作流校验失败，请检查是否缺失、缺值，连线是否正常\\n「生成标准视频知识分块」需填写必填项 用户问题';
+          document.body.appendChild(toast);
+        });
+      </script>
+    </body></html>`;
+
+    const server = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === '/api/core/app/detail') {
+          return Response.json({ code: 200, data: { _id: 'app_ui_sim', nodes: [{ nodeId: 'genChunk', flowNodeType: 'chatNode', inputs: [], outputs: [] }], edges: [] } });
+        }
+        return new Response(html, { headers: { 'Content-Type': 'text/html; charset=utf-8' } });
+      },
+    });
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'fgpt-a51-'));
+    try {
+      const client = new FastGPTClient(tmpHome);
+      client.saveConfig({ base: `http://127.0.0.1:${server.port}` });
+      fs.writeFileSync(path.join(tmpHome, 'cookies.json'), JSON.stringify({ fastgpt_token: 'mock' }));
+
+      // 关掉 clickRun 时（旧行为）静态扫描漏检为 ok
+      const staticOnly = await runUiCanvasCheck({
+        client,
+        accountHome: tmpHome,
+        appId: 'app_ui_sim',
+        noCache: true,
+        settleMs: 300,
+        clickRun: false,
+      });
+      expect(staticOnly.verdict).toBe('ok');
+
+      // 开启 clickRun（默认新行为）自动点击「运行」，精准检出 Toast 与新增红框节点
+      const withRun = await runUiCanvasCheck({
+        client,
+        accountHome: tmpHome,
+        appId: 'app_ui_sim',
+        noCache: true,
+        settleMs: 300,
+        clickRun: true,
+      });
+      expect(withRun.ok).toBe(false);
+      expect(withRun.verdict).toBe('has_offenders');
+      expect(withRun.runChecked).toBe(true);
+      expect(withRun.runCheckToasts?.[0]).toContain('需填写必填项 用户问题');
+      expect(withRun.offenders?.some((o) => o.nodeId === 'genChunk')).toBe(true);
+    } finally {
+      server.stop(true);
+      fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
+  }, 30_000);
 });

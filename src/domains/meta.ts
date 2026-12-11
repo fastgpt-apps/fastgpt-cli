@@ -5,7 +5,7 @@
 import { z } from 'zod';
 import { defineCommand, registry, type DomainName } from '../core/command.ts';
 import { buildCommandDescribe, buildDomainHelp, buildRootHelp } from '../core/schema-gen.ts';
-import { cliError, suggestClosest } from '../core/errors.ts';
+import { cliError, CliError, suggestClosest } from '../core/errors.ts';
 import { resolveAccount } from '../infra/account.ts';
 import { FastGPTClient } from '../infra/client.ts';
 import { DslVersionStore } from '../infra/dsl-store.ts';
@@ -99,13 +99,14 @@ export function registerMetaDomain(): void {
   defineCommand({
     name: 'status',
     domain: 'meta',
-    summary: '环境健康自检与下一步状态机（合并原 start / doctor / info）',
+    summary: '环境健康自检与下一步状态机（默认轻量校验会话有效性，支持 --offline / --deep）',
     offline: true,
     aliases: ['meta status'],
     flags: z.object({
-      deep: z.boolean().default(false).describe('是否联网拉取实例版本与登录态详情'),
+      deep: z.boolean().default(false).describe('额外联网拉取实例版本与漂移状态'),
+      offline: z.boolean().default(false).describe('纯离线模式：跳过会话有效性联网探测'),
     }),
-    examples: ['fastgpt status', 'fastgpt status --deep'],
+    examples: ['fastgpt status', 'fastgpt status --deep', 'fastgpt status --offline'],
     async run({ flags, global }) {
       const acc = resolveAccount(global.account);
       const client = new FastGPTClient(acc.home);
@@ -117,21 +118,39 @@ export function registerMetaDomain(): void {
 
       let remoteVersion: string | null = null;
       let loggedIn: boolean | null = hasCookie ? null : false;
+      let loginState: 'valid' | 'expired' | 'not_logged_in' | 'unreachable' | 'unchecked' = hasCookie
+        ? 'unchecked'
+        : 'not_logged_in';
+      let probeError: string | undefined;
 
-      if (flags.deep && base) {
+      // A43：已配置服务地址且存在本地 cookie 时，默认做一次轻量 tokenLogin 探测，防止过期 cookie 仍误报“环境已就绪”
+      if (base && hasCookie && !flags.offline) {
         try {
-          const initData = await client.get<{ systemVersion?: string }>('/api/common/system/getInitData', { auth: false, timeoutMs: 5000 });
+          await client.get('/api/support/user/account/tokenLogin', { timeoutMs: 4000, retries: 0 });
+          loggedIn = true;
+          loginState = 'valid';
+        } catch (e) {
+          if (e instanceof CliError && (e.subtype === 'not_logged_in' || e.code === 401)) {
+            loggedIn = false;
+            loginState = 'expired';
+          } else {
+            loggedIn = null;
+            loginState = 'unreachable';
+            probeError = e instanceof Error ? e.message : String(e);
+          }
+        }
+      }
+
+      if (flags.deep && base && !flags.offline) {
+        try {
+          const initData = await client.get<{ systemVersion?: string }>('/api/common/system/getInitData', {
+            auth: false,
+            timeoutMs: 5000,
+            retries: 0,
+          });
           remoteVersion = initData?.systemVersion ?? null;
         } catch {
           remoteVersion = null;
-        }
-        if (hasCookie) {
-          try {
-            await client.get('/api/support/user/account/tokenLogin', { timeoutMs: 5000 });
-            loggedIn = true;
-          } catch {
-            loggedIn = false;
-          }
         }
       }
 
@@ -140,9 +159,15 @@ export function registerMetaDomain(): void {
       if (!base) {
         nextCommand = 'fastgpt env init --preset cn';
         why = '尚未配置 FastGPT 服务地址';
-      } else if (!hasCookie || loggedIn === false) {
+      } else if (!hasCookie) {
         nextCommand = 'fastgpt env login --scan --no-wait';
-        why = '尚未登录或登录态已失效';
+        why = '尚未登录';
+      } else if (loginState === 'expired') {
+        nextCommand = 'fastgpt env login --scan --no-wait';
+        why = '登录态已失效，请重新登录';
+      } else if (loginState === 'unreachable') {
+        nextCommand = 'fastgpt status --deep';
+        why = '服务不可达或探测超时，无法确认登录态';
       }
 
       return {
@@ -153,7 +178,9 @@ export function registerMetaDomain(): void {
           base: base || null,
           configured: Boolean(base),
           hasCookie,
+          loginState,
           ...(loggedIn !== null ? { loggedIn } : {}),
+          ...(probeError ? { probeError } : {}),
           configuredVersion: cfg.systemVersion ?? null,
           ...(remoteVersion ? { remoteVersion } : {}),
         },

@@ -137,6 +137,12 @@ export const ERROR_REGISTRY = {
     hint: '按 details.invalidFields 修复节点或连线后重试',
     actionRequired: 'self',
   },
+  node_count_decrease: {
+    category: Category.validation,
+    message: '本地节点数少于线上现值，已拦截防误覆盖',
+    hint: '请先核对 details.removed 节点列表；确认删减覆盖请加 --allow-shrink',
+    actionRequired: 'self',
+  },
   invalid_account_name: {
     category: Category.validation,
     message: '账号名不合法',
@@ -218,6 +224,12 @@ export const ERROR_REGISTRY = {
     message: '命令用法错误',
     hint: '运行 fastgpt help 或 fastgpt describe <cmd> 查看精确用法',
     nextCommand: 'fastgpt help',
+    actionRequired: 'self',
+  },
+  ambiguous_push_target: {
+    category: Category.usage,
+    message: '工作流文件包含顶层 appId，但未指定 --app 或 --new',
+    hint: '更新原应用请显式传 --app <appId>，新建独立副本请加 --new（或移除文件顶层 appId）',
     actionRequired: 'self',
   },
   unknown_command: {

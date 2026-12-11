@@ -14,7 +14,15 @@ import { definePipeline } from '../core/pipeline.ts';
 import { cliError } from '../core/errors.ts';
 import { readJsonOrStdin } from '../core/output.ts';
 import { buildFromDsl, type FlowEdge, type FlowNode } from '../dsl/nodes.ts';
-import { diffWorkflow, stripUiNoise, summarizeWorkflowChange, validateCronConfig, validateWorkflow } from '../dsl/validate.ts';
+import {
+  buildPushChangeSummary,
+  detectDraftPublishDivergence,
+  diffWorkflow,
+  stripUiNoise,
+  summarizeWorkflowChange,
+  validateCronConfig,
+  validateWorkflow,
+} from '../dsl/validate.ts';
 import { resolveAccount } from '../infra/account.ts';
 import { FastGPTClient } from '../infra/client.ts';
 import { DslVersionStore } from '../infra/dsl-store.ts';
@@ -62,14 +70,43 @@ interface AppDetailResp {
   intro?: string;
   type?: string;
   version?: string;
+  publishedVersionId?: string | null;
   nodes?: FlowNode[];
   modules?: FlowNode[];
   edges?: FlowEdge[];
   chatConfig?: Record<string, unknown>;
 }
 
-function nodesOfDetail(detail?: AppDetailResp | null): FlowNode[] {
+interface AppLatestVersionResp {
+  versionId?: string;
+  versionName?: string;
+  nodes?: FlowNode[];
+  modules?: FlowNode[];
+  edges?: FlowEdge[];
+  chatConfig?: Record<string, unknown>;
+}
+
+function nodesOfDetail(detail?: AppDetailResp | AppLatestVersionResp | null): FlowNode[] {
   return detail?.nodes ?? detail?.modules ?? [];
+}
+
+/** A56：安全拉取最新正式发布态（version/latest），未发布或老版本不支持该接口时静默返回 null */
+async function fetchLatestPublishedVersion(
+  client: FastGPTClient,
+  appId: string,
+): Promise<AppLatestVersionResp | null> {
+  try {
+    const latest = await client.get<AppLatestVersionResp>(
+      `/api/core/app/version/latest?appId=${encodeURIComponent(appId)}`,
+      { timeoutMs: 8000, retries: 1 },
+    );
+    if (!latest || typeof latest !== 'object') return null;
+    const ns = nodesOfDetail(latest);
+    if (ns.length === 0 && !latest.versionId) return null;
+    return latest;
+  } catch {
+    return null;
+  }
 }
 
 /** 推断工作流应用类型：显式 --type > DSL 顶层 type > 含 pluginInput 自动识别为 plugin > 默认 advanced */
@@ -370,6 +407,7 @@ export function registerWfDomain(): void {
     positionals: [{ name: 'file', required: true, desc: '工作流 JSON 文件路径（传 - 读 stdin）' }],
     flags: z.object({
       app: z.string().optional().describe('目标应用 appId（传入则更新已有应用，绝不新建）'),
+      new: z.boolean().default(false).describe('明确新建独立应用副本（忽略工作流 JSON 顶层残留的 appId）'),
       shadow: z.boolean().default(false).describe('创建临时影子应用部署'),
       message: z.string().optional().describe('版本说明（短参 -m，默认自动生成中文摘要）'),
       draft: z.boolean().default(false).describe('仅保存草稿，不发布正式版本'),
@@ -382,6 +420,8 @@ export function registerWfDomain(): void {
       'cron-tz': z.string().optional().describe('定时执行时区（默认 Asia/Shanghai）'),
       'cron-prompt': z.string().optional().describe('定时执行默认触发提问（默认空串）'),
       'clear-cron': z.boolean().default(false).describe('清除定时执行配置'),
+      'allow-shrink': z.boolean().default(false).describe('A48：允许更新已有应用时净减少节点数（默认拦截以防误覆盖）'),
+      'verify-draft': z.boolean().default(false).describe('A56：推送后回读 app/detail 与 version/latest 校验草稿与发布态落库一致'),
       force: z.boolean().default(false).describe('跳过离线 lint 阻塞错误强行推送（不推荐）'),
     }),
     shorts: { m: 'message' },
@@ -425,8 +465,24 @@ export function registerWfDomain(): void {
         }
       }
 
-      let appId = flags.app ?? (flags.shadow ? undefined : loaded.appId);
-      let prevWf: { nodes: FlowNode[]; edges: FlowEdge[] } | null = null;
+      // A53 关键修复：严格遵循“有 --app 更新，无 --app 新建”契约，阻断文件顶层残留 appId 导致的静默误覆盖
+      if (flags.app && flags.new) {
+        throw cliError('bad_usage', {
+          message: '--app 与 --new 不能同时指定',
+          hint: '更新已有应用只传 --app <appId>；新建独立副本只传 --new',
+        });
+      }
+      if (!flags.app && !flags.shadow && !flags.new && loaded.appId) {
+        throw cliError('ambiguous_push_target', {
+          message: `文件顶层包含 appId="${loaded.appId}"；为防静默覆盖原应用，更新原应用请显式传 --app ${loaded.appId}，新建独立副本请加 --new（或移除顶层 appId）`,
+          hint: `更新原应用：fastgpt wf push ${args.file} --app ${loaded.appId} ；新建独立副本：fastgpt wf push ${args.file} --new`,
+          nextCommand: `fastgpt wf push ${args.file} --app ${loaded.appId}`,
+          details: { fileAppId: loaded.appId, file: String(args.file) },
+        });
+      }
+
+      let appId = flags.shadow ? undefined : flags.app;
+      let prevWf: { nodes: FlowNode[]; edges: FlowEdge[]; chatConfig?: Record<string, unknown> } | null = null;
       let mergedChatConfig: Record<string, unknown> = { ...loaded.chatConfig };
       let cronMutated = false;
 
@@ -509,7 +565,11 @@ export function registerWfDomain(): void {
         let existingName: string | undefined;
         try {
           const detail = await client.get<AppDetailResp>(`/api/core/app/detail?appId=${encodeURIComponent(appId)}`);
-          prevWf = { nodes: nodesOfDetail(detail), edges: detail?.edges ?? [] };
+          prevWf = {
+            nodes: nodesOfDetail(detail),
+            edges: detail?.edges ?? [],
+            chatConfig: detail?.chatConfig ?? {},
+          };
           existingName = detail?.name;
           if (detail?.type === 'plugin' || detail?.type === 'advanced') {
             resolvedAppType = detail.type;
@@ -523,6 +583,28 @@ export function registerWfDomain(): void {
         } catch {
           /* ignore */
         }
+
+        // A48 关键修复：更新已有应用时，默认拦截节点数净减少（防止拿精简/旧文件误删线上节点）
+        if (prevWf && prevWf.nodes.length > 0 && loaded.nodes.length < prevWf.nodes.length && !flags['allow-shrink']) {
+          const nextIds = new Set(loaded.nodes.map((n) => n.nodeId));
+          const removedNodes = prevWf.nodes.filter((n) => !nextIds.has(n.nodeId));
+          const removedIds = removedNodes.map((n) => n.nodeId);
+          const shrinkDelta = prevWf.nodes.length - loaded.nodes.length;
+          throw cliError('node_count_decrease', {
+            message: `线上 ${prevWf.nodes.length} 节点 → 本地 ${loaded.nodes.length} 节点（净减 ${shrinkDelta}），确认覆盖请加 --allow-shrink`,
+            hint: '请检查 details.removed 确认被删节点是否符合预期；如确需删减节点请加 --allow-shrink 重试',
+            nextCommand: `fastgpt wf push ${args.file} --app ${appId} --allow-shrink`,
+            details: {
+              appId,
+              onlineNodes: prevWf.nodes.length,
+              localNodes: loaded.nodes.length,
+              delta: -shrinkDelta,
+              removed: removedIds,
+              removedDetails: removedNodes.map((n) => ({ nodeId: n.nodeId, name: n.name, type: n.flowNodeType })),
+            },
+          });
+        }
+
         finalAppName = flags.name || existingName;
         // 在保留线上 chatConfig 后合并定时参数（支持仅改 --cron-tz 或 --cron-prompt）
         const applied = applyScheduleFlags(mergedChatConfig, cronOpts);
@@ -583,6 +665,47 @@ export function registerWfDomain(): void {
         );
       }
 
+      // A50：更新已有应用时构造结构化变更摘要（节点数、modelId、variables、cron）
+      const changes = prevWf
+        ? buildPushChangeSummary(prevWf, {
+            nodes: finalLoaded.nodes,
+            edges: finalLoaded.edges,
+            chatConfig: mergedChatConfig,
+          })
+        : undefined;
+
+      // A56：可选 --verify-draft 回读 app/detail 与 version/latest 校验草稿/发布态一致（防浏览器旧标签 auto_save 回退）
+      let draftVerified: boolean | undefined;
+      let verifyWarning: string | undefined;
+      let verifyDivergence: Record<string, unknown> | undefined;
+      if (flags['verify-draft']) {
+        const afterDetail = await client
+          .get<AppDetailResp>(`/api/core/app/detail?appId=${encodeURIComponent(appId)}`)
+          .catch(() => null);
+        const afterLatest = !flags.draft ? await fetchLatestPublishedVersion(client, appId) : null;
+        if (afterDetail) {
+          const draftDiff = diffWorkflow(
+            { nodes: finalLoaded.nodes, edges: finalLoaded.edges, chatConfig: mergedChatConfig },
+            { nodes: nodesOfDetail(afterDetail), edges: afterDetail.edges ?? [], chatConfig: afterDetail.chatConfig },
+          );
+          const pubDiv = afterLatest
+            ? detectDraftPublishDivergence(
+                { nodes: nodesOfDetail(afterDetail), edges: afterDetail.edges ?? [], chatConfig: afterDetail.chatConfig },
+                { nodes: nodesOfDetail(afterLatest), edges: afterLatest.edges ?? [], chatConfig: afterLatest.chatConfig },
+              )
+            : null;
+          draftVerified = draftDiff.verdict !== 'data_loss' && !pubDiv?.diverged;
+          if (!draftVerified) {
+            verifyWarning =
+              '草稿落库校验发现偏差或草稿/发布态分裂（可能被未刷新的浏览器画布 auto_save 覆盖），建议刷新浏览器后重推';
+            verifyDivergence = {
+              draftDiff,
+              ...(pubDiv?.diverged ? { draftVsPublish: pubDiv } : {}),
+            };
+          }
+        }
+      }
+
       if (pipelineState) {
         pipelineState.appId = appId;
         pipelineState.appType = resolvedAppType;
@@ -605,6 +728,14 @@ export function registerWfDomain(): void {
         nodes: finalLoaded.nodes.length,
         edges: finalLoaded.edges.length,
         autoFixedCount: norm.autoFixed.length,
+        ...(changes ? { changes } : {}),
+        ...(draftVerified !== undefined ? { draftVerified } : {}),
+        ...(verifyWarning
+          ? { warningCode: 'draft_publish_diverged', warning: verifyWarning, ...(verifyDivergence ? { divergence: verifyDivergence } : {}) }
+          : {}),
+        ...(prevWf && !verifyWarning
+          ? { hint: '如浏览器已打开该应用画布，请刷新页面以免旧标签 auto_save 覆盖新草稿' }
+          : {}),
         ...(resolvedParent !== undefined ? { parentId: resolvedParent.id } : {}),
         ...(pushedPath ? { path: pushedPath } : {}),
         ...(mergedChatConfig.scheduledTriggerConfig
@@ -621,7 +752,7 @@ export function registerWfDomain(): void {
   const wfDiff = defineCommand({
     name: 'wf diff',
     domain: 'wf',
-    summary: 'Stage 4 [落库核对]：5 分类对比本地提交与线上落库，精准拦截静默丢字段（data_loss）',
+    summary: 'Stage 4 [落库核对]：5 分类对比本地与线上落库，并检测草稿 (detail) 与发布态 (version/latest) 分裂',
     positionals: [
       { name: 'appId', required: true, desc: '目标应用 appId' },
       { name: 'file', required: true, desc: '本地工作流 JSON（传 - 读 stdin）' },
@@ -632,10 +763,14 @@ export function registerWfDomain(): void {
       const client = new FastGPTClient(acc.home);
       const appId = String(args.appId ?? pipelineState?.appId ?? '');
       const loaded = (pipelineState?.loaded as LoadedWf | undefined) ?? loadWorkflowFile(String(args.file));
-      const detail = await client.get<AppDetailResp>(`/api/core/app/detail?appId=${encodeURIComponent(appId)}`);
+      const [detail, latest] = await Promise.all([
+        client.get<AppDetailResp>(`/api/core/app/detail?appId=${encodeURIComponent(appId)}`),
+        fetchLatestPublishedVersion(client, appId),
+      ]);
+      const draftState = { nodes: nodesOfDetail(detail), edges: detail?.edges ?? [], chatConfig: detail?.chatConfig };
       const diff = diffWorkflow(
         { nodes: loaded.nodes, edges: loaded.edges, chatConfig: loaded.hasChatConfig ? loaded.chatConfig : undefined },
-        { nodes: nodesOfDetail(detail), edges: detail?.edges ?? [], chatConfig: detail?.chatConfig },
+        draftState,
       );
       if (diff.verdict === 'data_loss') {
         throw cliError('workflow_validate_failed', {
@@ -644,7 +779,34 @@ export function registerWfDomain(): void {
           nextCommand: `fastgpt wf get ${appId} --raw`,
         });
       }
-      return { appId, ...diff };
+
+      // A56：同步比对草稿 (app/detail) 与最新正式发布态 (version/latest)，发现分裂显式告警
+      const divergence = latest
+        ? detectDraftPublishDivergence(draftState, {
+            nodes: nodesOfDetail(latest),
+            edges: latest.edges ?? [],
+            chatConfig: latest.chatConfig,
+          })
+        : null;
+
+      return {
+        appId,
+        ...diff,
+        ...(divergence
+          ? {
+              draftPublishDiverged: divergence.diverged,
+              ...(divergence.diverged
+                ? {
+                    warningCode: 'draft_publish_diverged',
+                    warning:
+                      '编辑态草稿 (app/detail) 与最新正式发布态 (version/latest) 不一致，浏览器旧标签 auto_save 可能已回退草稿或尚未发布正式版',
+                    draftVsPublish: divergence,
+                    latestVersionName: latest?.versionName,
+                  }
+                : {}),
+            }
+          : {}),
+      };
     },
   });
 
@@ -686,7 +848,7 @@ export function registerWfDomain(): void {
       });
       if (!res.ok) {
         const uiHint = res.uiCheck
-          ? `；画布检测到报错（${res.uiCheck.verdict}）：${(res.uiCheck.offenders ?? []).map((o) => `${o.nodeId}(${o.issues.join('；')})`).join(' | ') || (res.uiCheck.pageErrors ?? []).join('；')}`
+          ? `；画布检测到报错（${res.uiCheck.verdict}）：${(res.uiCheck.runCheckToasts ?? []).join(' | ') || (res.uiCheck.offenders ?? []).map((o) => `${o.nodeId}(${o.issues.join('；')})`).join(' | ') || (res.uiCheck.pageErrors ?? []).join('；')}`
           : '';
         const nodeErrHint = res.failedNodes?.length
           ? `（节点报错：${res.failedNodes[0]!.name}: ${res.failedNodes[0]!.error}）`
@@ -730,13 +892,14 @@ export function registerWfDomain(): void {
   const wfUi = defineCommand({
     name: 'wf ui',
     domain: 'wf',
-    summary: 'Stage 6 [画布验证]：结构指纹缓存 + 稳定等待 + 四路精准抓错（红字/红框/校验文案/invalid）',
+    summary: 'Stage 6 [画布验证]：结构指纹缓存 + 稳定等待 + 静态四路抓错 + 自动点击「运行」触发前端 workflowCheck',
     positionals: [{ name: 'appId', required: true, desc: '目标应用 appId' }],
     flags: z.object({
       'no-cache': z.boolean().default(false).describe('忽略结构指纹缓存，强制打开无头 Chrome 重验'),
       wait: z.number().default(1500).describe('节点出现后的最小稳定等待毫秒数（默认 1500ms）'),
+      'run-check': z.boolean().default(true).describe('A51：静态扫描后点击右上角「运行」触发前端校验（可用 --no-run-check 关闭）'),
     }),
-    examples: ['fastgpt wf ui 67...', 'fastgpt wf ui 67... --no-cache --wait 2000'],
+    examples: ['fastgpt wf ui 67...', 'fastgpt wf ui 67... --no-cache --wait 2000', 'fastgpt wf ui 67... --no-run-check'],
     async run({ args, flags, global, pipelineState }) {
       const acc = resolveAccount(global.account);
       const client = new FastGPTClient(acc.home);
@@ -747,6 +910,7 @@ export function registerWfDomain(): void {
         appId,
         noCache: flags['no-cache'],
         settleMs: Math.max(0, flags.wait),
+        clickRun: flags['run-check'],
       });
     },
   });
@@ -807,8 +971,9 @@ export function registerWfDomain(): void {
     ],
     flags: z.object({
       count: z.number().default(15).describe('ls 时返回历史版本条数'),
-      message: z.string().optional().describe('publish 时的版本说明（短参 -m）'),
+      message: z.string().optional().describe('publish / rollback 时的版本说明（短参 -m）'),
       confirm: z.boolean().default(false).describe('rollback 时的确认开关'),
+      'sync-draft': z.boolean().default(true).describe('A49：rollback 时同步回写编辑态草稿（默认开启，可用 --no-sync-draft 仅回滚发布态）'),
     }),
     shorts: { m: 'message' },
     async run({ args, flags, global }) {
@@ -874,25 +1039,68 @@ export function registerWfDomain(): void {
         const verId = args.v1 as string | undefined;
         if (!verId) throw cliError('missing_argument', { message: '用法：fastgpt wf ver rollback <appId> <verId> --confirm' });
         if (!flags.confirm) {
-          return { ok: true, dryRun: true, appId, wouldRollbackTo: verId, next: `fastgpt wf ver rollback ${appId} ${verId} --confirm` };
+          return {
+            ok: true,
+            dryRun: true,
+            appId,
+            wouldRollbackTo: verId,
+            syncDraft: flags['sync-draft'],
+            next: `fastgpt wf ver rollback ${appId} ${verId} --confirm`,
+          };
         }
         const snap = await client.get<AppDetailResp & { versionName?: string }>(
           `/api/core/app/version/detail?appId=${encodeURIComponent(appId)}&versionId=${encodeURIComponent(verId)}`,
         );
+        const snapNodes = nodesOfDetail(snap);
+        const snapEdges = snap?.edges ?? [];
+        const snapChatConfig = snap?.chatConfig ?? {};
         const versionName = flags.message || `回滚至 ${snap?.versionName || verId}`;
+
+        // A49 关键修复：与 wf push 一致先同步回写编辑态草稿 (autoSave:true)，再发布正式版，彻底避免画布与运行时版本分裂
+        if (flags['sync-draft']) {
+          await client.post(
+            `/api/core/app/version/publish?appId=${encodeURIComponent(appId)}`,
+            {
+              nodes: snapNodes,
+              edges: snapEdges,
+              chatConfig: snapChatConfig,
+              isPublish: false,
+              autoSave: true,
+              versionName,
+            },
+            { retries: 2 },
+          );
+        }
         await client.post(
           `/api/core/app/version/publish?appId=${encodeURIComponent(appId)}`,
           {
-            nodes: nodesOfDetail(snap),
-            edges: snap?.edges ?? [],
-            chatConfig: snap?.chatConfig ?? {},
+            nodes: snapNodes,
+            edges: snapEdges,
+            chatConfig: snapChatConfig,
             isPublish: true,
             autoSave: false,
             versionName,
           },
           { retries: 2 },
         );
-        return { ok: true, appId, rolledBackTo: verId, versionName };
+
+        let draftNodes: number | undefined;
+        try {
+          const afterDetail = await client.get<AppDetailResp>(`/api/core/app/detail?appId=${encodeURIComponent(appId)}`);
+          draftNodes = nodesOfDetail(afterDetail).length;
+        } catch {
+          /* ignore */
+        }
+
+        return {
+          ok: true,
+          appId,
+          rolledBackTo: verId,
+          versionName,
+          draftSynced: flags['sync-draft'],
+          publishedNodes: snapNodes.length,
+          ...(draftNodes !== undefined ? { draftNodes } : {}),
+        };
       }
 
       throw cliError('bad_usage', { message: `未知操作：wf ver ${action}`, hint: '可用：ls | diff | rollback | publish' });
@@ -1182,38 +1390,82 @@ export function registerWfDomain(): void {
   defineCommand({
     name: 'wf get',
     domain: 'wf',
-    summary: '读取线上应用工作流结构（默认去 UI 坐标噪声省 55% token，--raw 返回原始全量）',
+    summary: '读取线上应用工作流结构（标注 source=draft|publish，自动检测草稿与发布态分裂，默认去 UI 坐标噪声省 55% token）',
     positionals: [{ name: 'appId', required: true, desc: '应用 appId' }],
     flags: z.object({
       raw: z.boolean().default(false).describe('保留完整原始字段（含 position / avatar）'),
+      source: z.enum(['draft', 'publish']).default('draft').describe('A49/A56：读取源 draft（编辑态 app/detail，默认）| publish（最新发布态 version/latest）'),
       out: z.string().optional().describe('同时写入本地 JSON 文件'),
     }),
-    examples: ['fastgpt wf get 67...', 'fastgpt wf get 67... --raw --out backup.json'],
+    examples: ['fastgpt wf get 67...', 'fastgpt wf get 67... --source publish', 'fastgpt wf get 67... --raw --out backup.json'],
     async run({ args, flags, global }) {
       const acc = resolveAccount(global.account);
       const client = new FastGPTClient(acc.home);
       const appId = String(args.appId);
-      const detail = await client.get<AppDetailResp>(`/api/core/app/detail?appId=${encodeURIComponent(appId)}`);
-      // 关键修复 A2/A3：优先读 detail.nodes，向后兼容 detail.modules
-      const nodes = nodesOfDetail(detail);
+      const [detail, latest] = await Promise.all([
+        client.get<AppDetailResp>(`/api/core/app/detail?appId=${encodeURIComponent(appId)}`),
+        fetchLatestPublishedVersion(client, appId),
+      ]);
 
-      const payload = {
+      if (flags.source === 'publish' && !latest) {
+        throw cliError('api_error', {
+          message: `应用 ${appId} 尚未发布正式版本（version/latest 为空），无法按 --source publish 读取`,
+          hint: `可改用默认 --source draft 读取编辑态草稿，或先执行 fastgpt wf ver publish ${appId}`,
+          nextCommand: `fastgpt wf get ${appId} --source draft`,
+        });
+      }
+
+      const draftNodes = nodesOfDetail(detail);
+      const draftEdges = detail?.edges ?? [];
+      const draftChatConfig = detail?.chatConfig ?? {};
+
+      const selectedNodes = flags.source === 'publish' ? nodesOfDetail(latest) : draftNodes;
+      const selectedEdges = flags.source === 'publish' ? (latest?.edges ?? []) : draftEdges;
+      const selectedChatConfig = flags.source === 'publish' ? (latest?.chatConfig ?? {}) : draftChatConfig;
+
+      // A56：同步比对草稿 (app/detail) 与发布态 (version/latest)，发现分裂显式告警
+      const divergence = latest
+        ? detectDraftPublishDivergence(
+            { nodes: draftNodes, edges: draftEdges, chatConfig: draftChatConfig },
+            { nodes: nodesOfDetail(latest), edges: latest.edges ?? [], chatConfig: latest.chatConfig },
+          )
+        : null;
+
+      const exportablePayload = {
         ok: true,
         appId: detail?._id ?? appId,
+        source: flags.source,
         name: detail?.name,
         type: detail?.type,
         ...(detail?.intro ? { intro: detail.intro } : {}),
-        nodes: flags.raw ? nodes : stripUiNoise(nodes),
-        edges: detail?.edges ?? [],
-        chatConfig: detail?.chatConfig ?? {},
-        ...(detail?.chatConfig && (detail.chatConfig as Record<string, unknown>).scheduledTriggerConfig
-          ? { scheduledTriggerConfig: (detail.chatConfig as Record<string, unknown>).scheduledTriggerConfig }
+        ...(latest?.versionId ? { publishedVersionId: latest.versionId } : detail?.publishedVersionId ? { publishedVersionId: detail.publishedVersionId } : {}),
+        ...(latest?.versionName ? { latestVersionName: latest.versionName } : {}),
+        nodes: flags.raw ? selectedNodes : stripUiNoise(selectedNodes),
+        edges: selectedEdges,
+        chatConfig: selectedChatConfig,
+        ...(selectedChatConfig && (selectedChatConfig as Record<string, unknown>).scheduledTriggerConfig
+          ? { scheduledTriggerConfig: (selectedChatConfig as Record<string, unknown>).scheduledTriggerConfig }
           : {}),
       };
       if (flags.out) {
-        fs.writeFileSync(flags.out, JSON.stringify(payload, null, 2));
+        fs.writeFileSync(flags.out, JSON.stringify(exportablePayload, null, 2));
       }
-      return payload;
+      return {
+        ...exportablePayload,
+        ...(divergence
+          ? {
+              draftPublishDiverged: divergence.diverged,
+              ...(divergence.diverged
+                ? {
+                    warningCode: 'draft_publish_diverged',
+                    warning:
+                      '编辑态草稿 (app/detail) 与最新正式发布态 (version/latest) 不一致，画布调试与线上 OpenAPI 执行可能跑在不同版本',
+                    divergence,
+                  }
+                : {}),
+            }
+          : {}),
+      };
     },
   });
 

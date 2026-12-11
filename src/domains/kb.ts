@@ -25,7 +25,25 @@ import {
 
 const IMAGE_EXT_RE = /\.(png|jpe?g|webp|gif|bmp)$/i;
 const TABLE_EXT_RE = /\.(csv|xlsx?)$/i;
-const TAG_ACTIONS = new Set(['ls', 'list', 'create', 'set']);
+const TAG_ACTIONS = new Set(['ls', 'list', 'create', 'update', 'rm', 'delete', 'set']);
+
+/** 解析 --options 参数（支持 JSON 字符串数组或逗号/分号分隔，自动去空去重；传空串表示清空为 []） */
+export function parseTagOptionsList(raw?: string): string[] | undefined {
+  if (raw === undefined) return undefined;
+  const s = raw.trim();
+  if (!s) return [];
+  if (s.startsWith('[')) {
+    try {
+      const parsed = JSON.parse(s);
+      if (Array.isArray(parsed)) {
+        return [...new Set(parsed.map((x) => String(x).trim()).filter(Boolean))];
+      }
+    } catch {
+      /* 非 JSON 数组则回退分隔符拆分 */
+    }
+  }
+  return [...new Set(s.split(/[,;|]/).map((x) => x.trim()).filter(Boolean))];
+}
 
 export interface DatasetTagMeta {
   tagId: string;
@@ -398,15 +416,17 @@ export function registerKbDomain(): void {
   const kbTag = defineCommand({
     name: 'kb tag',
     domain: 'kb',
-    summary: 'Stage 3 [标签管理]：文档标签查询、创建与批量打标（ls | create | set，自动解析 tagId 与类型）',
+    summary: 'Stage 3 [标签管理]：文档标签维度与批量打标管理（ls | create | update | rm | set，自动解析 tagId 与类型）',
     positionals: [
-      { name: 'actionOrKbId', required: true, desc: '操作 ls|create|set，或直接传知识库 ID（默认 ls）' },
+      { name: 'actionOrKbId', required: true, desc: '操作 ls|create|update|rm|set，或直接传知识库 ID（默认 ls）' },
       { name: 'kbId', required: false, desc: '知识库 ID（首参为操作名时必填）' },
       { name: 'docId', required: false, desc: '文档 collectionId（set 时传入，或用 --ids / --ids-file）' },
     ],
     flags: z.object({
-      tag: z.string().optional().describe('标签名称或 tagId'),
+      tag: z.string().optional().describe('标签维度名称或 tagId'),
       type: z.enum(['string', 'number', 'datetime', 'array']).default('string').describe('create 时的标签类型'),
+      rename: z.string().optional().describe('update 时的新维度名称'),
+      options: z.string().optional().describe('create / update 时的预置选项列表（逗号分隔或 JSON 数组，update 时覆盖原选项）'),
       value: z.string().optional().describe('set 时的标签值（array 类型支持逗号分隔或 JSON 数组）'),
       ids: z.array(z.string()).optional().describe('批量打标的文档 ID 列表'),
       'ids-file': z.string().optional().describe('从文件读取文档 ID 列表（每行一个或 JSON 数组，自动分批提交）'),
@@ -414,11 +434,14 @@ export function registerKbDomain(): void {
       mode: z.enum(['add', 'remove']).default('add').describe('set 操作模式：add（写入/追加）| remove（移除）'),
       append: z.boolean().default(false).describe('array 类型标签追加而非覆盖'),
       'batch-size': z.number().default(100).describe('批量打标每批最大文档数'),
-      'dry-run': z.boolean().default(false).describe('仅打印解析后的请求体，不写入服务端'),
+      confirm: z.boolean().default(false).describe('rm / delete 删除维度时的确认开关'),
+      'dry-run': z.boolean().default(false).describe('仅打印解析后的请求体，不写入服务端（create / update / rm / set 均生效）'),
     }),
     examples: [
       'fastgpt kb tag ls 67...',
-      'fastgpt kb tag set 67... --ids col_1,col_2 --tag 文档类型 --value 技术文档',
+      'fastgpt kb tag create 67... --tag 来源 --type array --options "群聊,单聊,本地文件"',
+      'fastgpt kb tag update 67... --tag 来源 --rename 会话来源 --options "群聊,单聊"',
+      'fastgpt kb tag rm 67... --tag 废弃维度 --confirm',
       'fastgpt kb tag set 67... --ids-file ids.txt --pairs "文档类型=技术文档,来源=企微" --dry-run',
     ],
     async run({ args, flags, global, pipelineState }) {
@@ -461,8 +484,25 @@ export function registerKbDomain(): void {
           tagId: String(t._id ?? t.tagId ?? ''),
           tag: String(t.tag ?? ''),
           tagType: (t.tagType as DatasetTagMeta['tagType']) || 'string',
-          ...(Array.isArray(t.options) && t.options.length ? { options: t.options } : {}),
+          ...(Array.isArray(t.options) ? { options: t.options } : {}),
         }));
+      };
+
+      const findTargetTag = async (nameOrId: string): Promise<DatasetTagMeta> => {
+        const allTags = await fetchAllTags();
+        const hit = allTags.find((t) => t.tagId === nameOrId || t.tag === nameOrId);
+        if (!hit) {
+          throw cliError('tag_not_found', {
+            message: `知识库中不存在标签维度 "${nameOrId}"`,
+            hint:
+              allTags.length > 0
+                ? `可用维度：${allTags.map((t) => `${t.tag}(${t.tagType})`).join('、')}`
+                : '该知识库尚未创建任何标签维度',
+            nextCommand: `fastgpt kb tag ls ${kbId}`,
+            details: { missingTag: nameOrId, availableTags: allTags.map((t) => ({ tagId: t.tagId, tag: t.tag, tagType: t.tagType })) },
+          });
+        }
+        return hit;
       };
 
       if (action === 'ls' || action === 'list') {
@@ -471,14 +511,144 @@ export function registerKbDomain(): void {
       }
 
       if (action === 'create') {
-        if (!flags.tag) throw cliError('missing_argument', { message: '用法：fastgpt kb tag create <kbId> --tag <名> [--type string|number|datetime|array]' });
-        const created = await client.post<string | Record<string, unknown>>('/api/proApi/core/dataset/tag/create', {
+        if (!flags.tag) {
+          throw cliError('missing_argument', {
+            message: '用法：fastgpt kb tag create <kbId> --tag <名> [--type string|number|datetime|array] [--options a,b,c]',
+          });
+        }
+        const parsedOptions = parseTagOptionsList(flags.options);
+        const createBody = {
           datasetId: kbId,
           tag: flags.tag,
           tagType: flags.type,
-        });
-        const tagId = typeof created === 'string' ? created : (created?._id ?? created?.tagId ?? created);
-        return { ok: true, kbId, tagId, tag: flags.tag, tagType: flags.type };
+        };
+        // A42 修复：--dry-run 绝不写库，仅预览将发送的 create（以及 A45 自动补发的 update）请求体
+        if (flags['dry-run']) {
+          return {
+            ok: true,
+            dryRun: true,
+            kbId,
+            request: {
+              method: 'POST',
+              path: '/api/proApi/core/dataset/tag/create',
+              body: createBody,
+            },
+            ...(parsedOptions && parsedOptions.length > 0
+              ? {
+                  followUpUpdate: {
+                    method: 'PUT',
+                    path: '/api/proApi/core/dataset/tag/update',
+                    body: { datasetId: kbId, tagId: '<createdTagId>', tag: flags.tag, options: parsedOptions },
+                    note: 'FastGPT 服务端 tag/create 会忽略 options，正式执行时将自动追发 tag/update 写入选项',
+                  },
+                }
+              : {}),
+          };
+        }
+
+        const created = await client.post<string | Record<string, unknown>>('/api/proApi/core/dataset/tag/create', createBody);
+        const tagId = String(typeof created === 'string' ? created : (created?._id ?? created?.tagId ?? created));
+
+        // A45 修复：服务端 tag/create 会丢弃 options，若传入 --options 则自动追发 tag/update 写入选项
+        let finalOptions: unknown[] | undefined;
+        if (parsedOptions && parsedOptions.length > 0) {
+          await client.put('/api/proApi/core/dataset/tag/update', {
+            datasetId: kbId,
+            tagId,
+            tag: flags.tag,
+            options: parsedOptions,
+          });
+          const refreshed = await fetchAllTags().catch(() => []);
+          const hit = refreshed.find((t) => t.tagId === tagId || t.tag === flags.tag);
+          finalOptions = hit?.options ?? parsedOptions;
+        }
+
+        return {
+          ok: true,
+          kbId,
+          tagId,
+          tag: flags.tag,
+          tagType: flags.type,
+          ...(finalOptions !== undefined ? { options: finalOptions } : {}),
+        };
+      }
+
+      // A44 修复：新增 kb tag update，支持改维度名与覆盖选项（自动补齐服务端必填的 tag 字段）
+      if (action === 'update') {
+        if (!flags.tag) {
+          throw cliError('missing_argument', {
+            message: '用法：fastgpt kb tag update <kbId> --tag <原维度名或tagId> [--rename <新名>] [--options a,b,c]',
+          });
+        }
+        const parsedOptions = parseTagOptionsList(flags.options);
+        if (flags.rename === undefined && parsedOptions === undefined) {
+          throw cliError('missing_argument', {
+            message: '请至少指定 --rename 或 --options 之一',
+            hint: `示例：fastgpt kb tag update ${kbId} --tag ${flags.tag} --options "选项A,选项B"`,
+          });
+        }
+        const target = await findTargetTag(flags.tag);
+        const nextTagName = flags.rename?.trim() || target.tag;
+        const body: Record<string, unknown> = {
+          datasetId: kbId,
+          tagId: target.tagId,
+          tag: nextTagName,
+          ...(parsedOptions !== undefined ? { options: parsedOptions } : {}),
+        };
+
+        if (flags['dry-run']) {
+          return {
+            ok: true,
+            dryRun: true,
+            kbId,
+            target,
+            request: { method: 'PUT', path: '/api/proApi/core/dataset/tag/update', body },
+          };
+        }
+
+        await client.put('/api/proApi/core/dataset/tag/update', body);
+        const refreshed = await fetchAllTags().catch(() => []);
+        const updated = refreshed.find((t) => t.tagId === target.tagId);
+        return {
+          ok: true,
+          kbId,
+          tagId: target.tagId,
+          tag: updated?.tag ?? nextTagName,
+          tagType: updated?.tagType ?? target.tagType,
+          ...(updated?.options !== undefined
+            ? { options: updated.options }
+            : parsedOptions !== undefined
+              ? { options: parsedOptions }
+              : {}),
+        };
+      }
+
+      // A44 修复：新增 kb tag rm / delete，严格使用 query 参数 datasetId + id，且默认强制 --confirm 防误删
+      if (action === 'rm' || action === 'delete') {
+        if (!flags.tag) {
+          throw cliError('missing_argument', {
+            message: '用法：fastgpt kb tag rm <kbId> --tag <维度名或tagId> --confirm',
+          });
+        }
+        const target = await findTargetTag(flags.tag);
+        const query = { datasetId: kbId, id: target.tagId };
+        if (flags['dry-run'] || !flags.confirm) {
+          return {
+            ok: true,
+            dryRun: true,
+            kbId,
+            wouldDeleteTag: target,
+            request: { method: 'DELETE', path: '/api/proApi/core/dataset/tag/delete', query },
+            next: `fastgpt kb tag rm ${kbId} --tag ${JSON.stringify(target.tag)} --confirm`,
+          };
+        }
+
+        await client.del('/api/proApi/core/dataset/tag/delete', query);
+        return {
+          ok: true,
+          kbId,
+          deletedTag: target,
+        };
       }
 
       if (action === 'set') {
@@ -595,7 +765,7 @@ export function registerKbDomain(): void {
         };
       }
 
-      throw cliError('bad_usage', { message: `未知操作：kb tag ${action}`, hint: '可用：ls | create | set' });
+      throw cliError('bad_usage', { message: `未知操作：kb tag ${action}`, hint: '可用：ls | create | update | rm | set' });
     },
   });
 
@@ -935,7 +1105,7 @@ export function registerKbDomain(): void {
   defineCommand({
     name: 'kb get',
     domain: 'kb',
-    summary: '查看知识库完整配置（含模型、分块设置、网站库与第三方服务配置）',
+    summary: '查看知识库详情配置（含向量/文本/视觉模型、权限、同步状态与基础元信息）',
     positionals: [{ name: 'kbId', required: true, desc: '知识库 ID' }],
     async run({ args, global }) {
       const acc = resolveAccount(global.account);

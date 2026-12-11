@@ -161,14 +161,18 @@ export async function uploadChatLocalFile(
 
 export type LogOutcome = 'empty_failed' | 'partial_with_error' | 'ok';
 
-/** A21 统一失败分级函数：穿透服务端 errorCount 盲区，区分零产出 / 有错部分产出 / 正常 */
+/** A21/A46 统一失败分级函数：穿透服务端 errorCount 盲区，支持 --final-only 仅按终态节点失败判定 */
 export function classifyLogOutcome(input: {
   answerText: string;
   errorCount?: number;
   failedNodeCount?: number;
+  /** A46：为 true 时仅看终态轨迹失败数（failedNodeCount），不受服务端历史 errorCount（含重试后成功）污染 */
+  finalOnly?: boolean;
 }): LogOutcome {
   const hasAnswer = input.answerText.trim().length > 0;
-  const hasErr = Number(input.errorCount ?? 0) > 0 || Number(input.failedNodeCount ?? 0) > 0;
+  const hasErr = input.finalOnly
+    ? Number(input.failedNodeCount ?? 0) > 0
+    : Number(input.errorCount ?? 0) > 0 || Number(input.failedNodeCount ?? 0) > 0;
   if (!hasAnswer) return 'empty_failed';
   if (hasErr) return 'partial_with_error';
   return 'ok';
@@ -177,6 +181,7 @@ export function classifyLogOutcome(input: {
 export interface SilentUiCheckDiagnostic {
   verdict: 'has_offenders' | 'page_error';
   offenders?: UiOffender[];
+  runCheckToasts?: string[];
   pageErrors?: string[];
 }
 
@@ -438,16 +443,22 @@ export async function executeAppOnce(opts: {
   };
 
   const formatUiCheckHint = (ui: SilentUiCheckDiagnostic): string => {
+    const parts: string[] = [];
+    if (ui.runCheckToasts?.length) {
+      parts.push(`前端「运行」校验拦截：${ui.runCheckToasts.slice(0, 2).join(' | ')}`);
+    }
     if (ui.offenders?.length) {
-      return `静默画布检查发现 ${ui.offenders.length} 个报错节点：${ui.offenders
-        .slice(0, 3)
-        .map((o) => `${o.title || o.nodeId}(${o.issues.join('；')})`)
-        .join(' | ')}`;
+      parts.push(
+        `静默画布检查发现 ${ui.offenders.length} 个报错节点：${ui.offenders
+          .slice(0, 3)
+          .map((o) => `${o.title || o.nodeId}(${o.issues.join('；')})`)
+          .join(' | ')}`,
+      );
     }
     if (ui.pageErrors?.length) {
-      return `静默画布检查发现页面错误：${ui.pageErrors.join('；')}`;
+      parts.push(`静默画布检查发现页面错误：${ui.pageErrors.join('；')}`);
     }
-    return `静默画布检查发现异常（${ui.verdict}）`;
+    return parts.length > 0 ? parts.join('；') : `静默画布检查发现异常（${ui.verdict}）`;
   };
 
   const formatLogCheckHint = (log: SilentLogCheckDiagnostic): string => {
@@ -870,8 +881,9 @@ export function registerRunDomain(): void {
       size: z.number().default(20).describe('返回条数'),
       page: z.number().default(1).describe('页码'),
       search: z.string().optional().describe('关键词搜索'),
-      error: z.boolean().default(false).describe('仅看含报错的会话（配合 --trace 可同时筛出 errorCount=0 的零产出失败）'),
-      trace: z.boolean().default(false).describe('A21：下钻查会话末条 AI 回复与节点错误，输出 outcome 分级'),
+      error: z.boolean().default(false).describe('仅看含报错的会话（配合 --trace / --final-only 可穿透 errorCount 盲区或剔除重试成功记录）'),
+      'final-only': z.boolean().default(false).describe('A46：仅保留终态确实失败（空回答或终态轨迹含报错节点）的会话，剔除“重试后成功”记录（自动开启 --trace）'),
+      trace: z.boolean().default(false).describe('A21：下钻查会话末条 AI 回复与节点错误，输出 outcome 与 finalFailures'),
       'trace-limit': z.number().default(20).describe('--trace 最多下钻会话数（默认 20）'),
       outcome: z
         .enum(['empty_failed', 'partial_with_error', 'ok'])
@@ -881,6 +893,7 @@ export function registerRunDomain(): void {
     }),
     examples: [
       'fastgpt run logs 67... --days 1 --trace',
+      'fastgpt run logs 67... --days 7 --error --final-only',
       'fastgpt run logs 67... --days 7 --outcome empty_failed',
     ],
     async run({ args, flags, global }) {
@@ -902,7 +915,8 @@ export function registerRunDomain(): void {
         { retries: 2 },
       );
 
-      const needTrace = Boolean(flags.trace || flags.outcome);
+      const finalOnly = Boolean(flags['final-only']);
+      const needTrace = Boolean(flags.trace || flags.outcome || finalOnly);
       let list = data?.list ?? [];
       // 仅在未开启下钻时按服务端 errorCount 预过滤；开启下钻时留在分类后过滤，避免漏掉 errorCount=0 的零产出失败
       if (flags.error && !needTrace) {
@@ -935,10 +949,11 @@ export function registerRunDomain(): void {
               );
               const lastAi = [...(rec?.list ?? [])].reverse().find((r) => r.obj === 'AI');
               const valText = extractAnswerText(lastAi?.value);
-              let failedNodes: Array<{ nodeId: unknown; name: unknown; error: string }> = [];
+              let failedNodes: FailedTraceNode[] = [];
               let executedNodes: number | undefined;
+              let traceInspected = false;
 
-              // 对有报错或空回答的会话，进一步查一次节点轨迹拿真实报错摘要与执行节点数
+              // 对有报错或空回答的会话，进一步查一次节点轨迹，并复用 collectFailedTraceNodes 保持与 run trace 100% 同口径
               if (lastAi?.dataId && (!valText.trim() || Number(row.errorCount ?? 0) > 0)) {
                 const resNodes = await client
                   .get<Array<Record<string, unknown>>>(
@@ -947,21 +962,23 @@ export function registerRunDomain(): void {
                   )
                   .catch(() => null);
                 if (Array.isArray(resNodes)) {
+                  traceInspected = true;
                   executedNodes = resNodes.length;
-                  failedNodes = resNodes
-                    .filter((n) => n.errorText || n.error)
-                    .map((n) => ({
-                      nodeId: n.nodeId,
-                      name: n.moduleName ?? n.nodeId,
-                      error: String(n.errorText ?? n.error).slice(0, 160),
-                    }));
+                  failedNodes = collectFailedTraceNodes(resNodes);
                 }
               }
 
+              const errCnt = Number(row.errorCount ?? 0);
+              const finalFailures = failedNodes.length;
+              const recoveredAfterError = traceInspected && errCnt > 0 && finalFailures === 0 && valText.trim().length > 0;
+
+              row.finalFailures = finalFailures;
+              if (recoveredAfterError) row.recoveredAfterError = true;
               row.outcome = classifyLogOutcome({
                 answerText: valText,
-                errorCount: Number(row.errorCount ?? 0),
-                failedNodeCount: failedNodes.length,
+                errorCount: errCnt,
+                failedNodeCount: finalFailures,
+                finalOnly: finalOnly || traceInspected,
               });
               row.answerLength = valText.trim().length;
               if (executedNodes !== undefined) row.executedNodes = executedNodes;
@@ -976,9 +993,14 @@ export function registerRunDomain(): void {
       }
 
       let filteredRows = rows;
-      if (needTrace && flags.error) {
+      if (finalOnly) {
+        // A46：仅保留终态确实失败（空回答或终态节点失败数 > 0）的会话，剔除重试后成功与分支吞错记录
         filteredRows = filteredRows.filter(
-          (r) => Number(r.errorCount ?? 0) > 0 || (r.outcome && r.outcome !== 'ok'),
+          (r) => r.outcome === 'empty_failed' || Number(r.finalFailures ?? 0) > 0,
+        );
+      } else if (needTrace && flags.error) {
+        filteredRows = filteredRows.filter(
+          (r) => Number(r.errorCount ?? 0) > 0 || Number(r.finalFailures ?? 0) > 0 || (r.outcome && r.outcome !== 'ok'),
         );
       }
       if (flags.outcome) {
@@ -1000,7 +1022,11 @@ export function registerRunDomain(): void {
         count: filteredRows.length,
         ...(outcomeSummary ? { outcomeSummary } : {}),
         list: filteredRows,
-        ...(!needTrace ? { tip: '服务端 errorCount 无法区分零产出与残缺产出，建议加 --trace 或 --outcome empty_failed 下钻' } : {}),
+        ...(!needTrace
+          ? {
+              tip: '服务端 errorCount 含“重试后成功”且漏掉零产出失败，建议加 --trace 或 --error --final-only 下钻核实终态 finalFailures',
+            }
+          : {}),
         next: filteredRows[0]?.chatId ? `fastgpt run trace ${appId} ${filteredRows[0].chatId}` : undefined,
       };
     },

@@ -585,6 +585,83 @@ export function validateWorkflow(
         });
       }
 
+      // 3.5 A52：selectedType 与 value 类型双向对齐与冲突拦截（防止前端默认回落 reference 导致渲染为空并阻断「运行」）
+      if (
+        inp.key !== 'childrenNodeIdList' &&
+        inp.selectedType !== 'hidden' &&
+        Array.isArray(inp.renderTypeList) &&
+        inp.renderTypeList.length > 0 &&
+        !(inp.renderTypeList.length === 1 && inp.renderTypeList[0] === 'hidden')
+      ) {
+        const rtl = inp.renderTypeList;
+        const isRefTuple =
+          inp.valueType !== 'arrayString' &&
+          Array.isArray(inp.value) &&
+          inp.value.length === 2 &&
+          typeof inp.value[0] === 'string' &&
+          typeof inp.value[1] === 'string';
+        const isMultiRef =
+          inp.key === 'fileUrlList' &&
+          Array.isArray(inp.value) &&
+          inp.value.length > 0 &&
+          inp.value.every(
+            (item) => Array.isArray(item) && item.length === 2 && typeof item[0] === 'string' && typeof item[1] === 'string',
+          );
+
+        if (typeof inp.value === 'string' && inp.value.length > 0) {
+          const explicitRef = inp.selectedType === 'reference';
+          const implicitRefOrAgent = !inp.selectedType && (rtl[0] === 'reference' || rtl[0] === 'agentGenerated');
+          if (explicitRef || implicitRefOrAgent) {
+            const preferredText = inp.value.includes('\n')
+              ? rtl.includes('textarea')
+                ? 'textarea'
+                : rtl.includes('input')
+                  ? 'input'
+                  : rtl.includes('JSONEditor')
+                    ? 'JSONEditor'
+                    : null
+              : rtl.includes('textarea')
+                ? 'textarea'
+                : rtl.includes('input')
+                  ? 'input'
+                  : rtl.includes('JSONEditor')
+                    ? 'JSONEditor'
+                    : null;
+
+            if (preferredText) {
+              const prevSel = inp.selectedType ?? `(未设置，前端默认 ${rtl[0]})`;
+              inp.selectedType = preferredText;
+              autoFixed.push({
+                where: `${n.nodeId}.${inp.key}.selectedType`,
+                from: prevSel,
+                to: preferredText,
+                reason: `输入 "${inp.key}" 的 value 为非空字符串，若按 ${rtl[0]} 渲染在前端画布会显示为空占位并阻断「运行」，已自动设为 "${preferredText}"`,
+              });
+            } else {
+              const onlyRefLike = rtl.every((r) => r === 'reference' || r === 'agentGenerated');
+              if (onlyRefLike && inp.canEdit !== true) {
+                issues.push({
+                  code: 'selected_type_value_mismatch',
+                  severity: 'error',
+                  where: `${n.nodeId}.${inp.key}`,
+                  message: `输入 "${inp.key}" 仅支持引用模式（renderTypeList=${JSON.stringify(rtl)}），不得填入字符串常量（前端画布将渲染为空并阻断运行）`,
+                  fix: '将 value 改为上游引用 ["nodeId","outputKey"]，或在 renderTypeList 中补齐 "textarea"/"input" 并设置对应 selectedType',
+                });
+              }
+            }
+          }
+        } else if ((isRefTuple || isMultiRef) && rtl.includes('reference') && inp.selectedType !== 'reference') {
+          const prevSel = inp.selectedType ?? `(未设置，前端默认 ${rtl[0]})`;
+          inp.selectedType = 'reference';
+          autoFixed.push({
+            where: `${n.nodeId}.${inp.key}.selectedType`,
+            from: prevSel,
+            to: 'reference',
+            reason: `输入 "${inp.key}" 的 value 为变量引用数组，已自动将 selectedType 修正为 "reference"`,
+          });
+        }
+      }
+
       // 4. canEdit 动态输入填常量检测（前端只渲染引用选择器 → 常量会变空占位报红）
       if (
         inp.canEdit === true &&
@@ -1046,4 +1123,140 @@ export function summarizeWorkflowChange(
   if (d.changed.length) parts.push(`调整参数(${d.changed.length}处)`);
   if (d.edgeDelta !== 0) parts.push(`连线${d.edgeDelta > 0 ? '+' : ''}${d.edgeDelta}`);
   return parts.length > 0 ? parts.join('、') : '内容微调';
+}
+
+export interface PushChangeSummary {
+  nodeCount: string;
+  edgeCount?: string;
+  addedNodes?: string[];
+  removedNodes?: string[];
+  modelId?: Array<{ nodeId: string; name?: string; from: string | null; to: string | null }>;
+  variables?: string;
+  variablesAdded?: string[];
+  variablesRemoved?: string[];
+  cron?: string;
+  changedFields?: string[];
+}
+
+function extractNodeModelMap(nodes: FlowNode[]): Map<string, { name?: string; modelId: string | null }> {
+  const map = new Map<string, { name?: string; modelId: string | null }>();
+  for (const n of nodes) {
+    const inp = (n.inputs ?? []).find((i) => i.key === 'modelId' || i.key === 'model');
+    if (inp && typeof inp.value === 'string' && inp.value.trim()) {
+      map.set(n.nodeId, { name: n.name, modelId: inp.value.trim() });
+    }
+  }
+  return map;
+}
+
+function formatCronBrief(chatConfig?: Record<string, unknown> | null): string {
+  const sc = chatConfig?.scheduledTriggerConfig as Partial<ScheduledTriggerConfig> | undefined;
+  if (!sc || !sc.cronString || !String(sc.cronString).trim()) return '(空)';
+  const tz = sc.timezone ? ` (${sc.timezone})` : '';
+  return `${String(sc.cronString).trim()}${tz}`;
+}
+
+/** A50：构造 wf push 更新前后的结构化变更摘要，防止模型/变量/定时/节点被静默覆盖 */
+export function buildPushChangeSummary(
+  prev: { nodes: FlowNode[]; edges: FlowEdge[]; chatConfig?: Record<string, unknown> },
+  next: { nodes: FlowNode[]; edges: FlowEdge[]; chatConfig?: Record<string, unknown> },
+): PushChangeSummary {
+  const diff = diffWorkflow(prev, next);
+  const summary: PushChangeSummary = {
+    nodeCount: `${prev.nodes.length} → ${next.nodes.length}`,
+  };
+  if (prev.edges.length !== next.edges.length) {
+    summary.edgeCount = `${prev.edges.length} → ${next.edges.length}`;
+  }
+  if (diff.addedNodes.length > 0) summary.addedNodes = diff.addedNodes;
+  if (diff.removedNodes.length > 0) summary.removedNodes = diff.removedNodes;
+
+  const prevModels = extractNodeModelMap(prev.nodes);
+  const nextModels = extractNodeModelMap(next.nodes);
+  const modelChanges: Array<{ nodeId: string; name?: string; from: string | null; to: string | null }> = [];
+  for (const nodeId of new Set([...prevModels.keys(), ...nextModels.keys()])) {
+    const a = prevModels.get(nodeId);
+    const b = nextModels.get(nodeId);
+    const fromVal = a?.modelId ?? null;
+    const toVal = b?.modelId ?? null;
+    if (fromVal !== toVal) {
+      modelChanges.push({
+        nodeId,
+        ...(b?.name || a?.name ? { name: b?.name || a?.name } : {}),
+        from: fromVal,
+        to: toVal,
+      });
+    }
+  }
+  if (modelChanges.length > 0) summary.modelId = modelChanges;
+
+  const prevVars = Array.isArray(prev.chatConfig?.variables)
+    ? (prev.chatConfig!.variables as Array<Record<string, unknown>>)
+    : [];
+  const nextVars = Array.isArray(next.chatConfig?.variables)
+    ? (next.chatConfig!.variables as Array<Record<string, unknown>>)
+    : [];
+  const prevVarKeys = new Set(prevVars.map((v) => String(v?.key ?? '')).filter(Boolean));
+  const nextVarKeys = new Set(nextVars.map((v) => String(v?.key ?? '')).filter(Boolean));
+  const varsAdded = [...nextVarKeys].filter((k) => !prevVarKeys.has(k));
+  const varsRemoved = [...prevVarKeys].filter((k) => !nextVarKeys.has(k));
+  if (
+    prevVars.length !== nextVars.length ||
+    varsAdded.length > 0 ||
+    varsRemoved.length > 0 ||
+    JSON.stringify(prevVars) !== JSON.stringify(nextVars)
+  ) {
+    summary.variables = `${prevVars.length} → ${nextVars.length}`;
+    if (varsAdded.length > 0) summary.variablesAdded = varsAdded;
+    if (varsRemoved.length > 0) summary.variablesRemoved = varsRemoved;
+  }
+
+  const prevCronRaw = prev.chatConfig?.scheduledTriggerConfig ?? null;
+  const nextCronRaw = next.chatConfig?.scheduledTriggerConfig ?? null;
+  if (JSON.stringify(prevCronRaw) !== JSON.stringify(nextCronRaw)) {
+    summary.cron = `${formatCronBrief(prev.chatConfig)} → ${formatCronBrief(next.chatConfig)}`;
+  }
+
+  if (diff.changed.length > 0) {
+    summary.changedFields = diff.changed.slice(0, 20);
+  }
+  return summary;
+}
+
+export interface DraftPublishDivergence {
+  diverged: boolean;
+  draftNodes: number;
+  publishNodes: number;
+  addedInPublish: string[];
+  removedInPublish: string[];
+  stripped: string[];
+  injected: string[];
+  changed: string[];
+  edgeDelta: number;
+}
+
+/** A56：比对编辑态草稿（app/detail）与最新正式发布态（version/latest），精准检测双态分裂 */
+export function detectDraftPublishDivergence(
+  draft: { nodes: FlowNode[]; edges: FlowEdge[]; chatConfig?: Record<string, unknown> },
+  publish: { nodes: FlowNode[]; edges: FlowEdge[]; chatConfig?: Record<string, unknown> },
+): DraftPublishDivergence {
+  const diff = diffWorkflow(draft, publish);
+  const diverged =
+    diff.addedNodes.length > 0 ||
+    diff.removedNodes.length > 0 ||
+    diff.stripped.length > 0 ||
+    diff.injected.length > 0 ||
+    diff.changed.length > 0 ||
+    diff.edgeDelta !== 0;
+  return {
+    diverged,
+    draftNodes: draft.nodes.length,
+    publishNodes: publish.nodes.length,
+    addedInPublish: diff.addedNodes,
+    removedInPublish: diff.removedNodes,
+    stripped: diff.stripped,
+    injected: diff.injected,
+    changed: diff.changed,
+    edgeDelta: diff.edgeDelta,
+  };
 }

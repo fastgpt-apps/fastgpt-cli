@@ -80,6 +80,27 @@ export function normalizeRef(v: unknown): [string, string] | unknown {
   return v;
 }
 
+/** A55：规范化多路文件引用列表（如 chatNode.fileUrlList），统一输出 Array<[nodeId, outputKey]> */
+export function normalizeMultiRefList(v: unknown): Array<[string, string]> | unknown {
+  if (typeof v === 'string') {
+    const norm = normalizeRef(v);
+    if (Array.isArray(norm) && norm.length === 2) return [norm as [string, string]];
+    return v;
+  }
+  if (!Array.isArray(v)) return v;
+  // 单个二元引用元组 ["n_start", "userFiles"]（元素不含冒号简写）→ 包装为 [["n_start", "userFiles"]]
+  if (
+    v.length === 2 &&
+    typeof v[0] === 'string' &&
+    typeof v[1] === 'string' &&
+    !/^[\w-]+:[\w-]+$/.test(v[0]) &&
+    !/^[\w-]+:[\w-]+$/.test(v[1])
+  ) {
+    return [[v[0], v[1]]];
+  }
+  return v.map((item) => normalizeRef(item));
+}
+
 /** 自动生成合法 handle 的连线构造器（支持 selectedTools 工具挂载边） */
 export function edge(source: string, target: string, sourceHandleSuffix?: string): FlowEdge {
   if (sourceHandleSuffix === 'selectedTools') {
@@ -316,14 +337,65 @@ defineNode({
   type: 'chat',
   flowNodeType: 'chatNode',
   category: 'ai',
-  summary: 'LLM AI 对话节点（不自动写 maxToken/temperature 避免服务端模型不兼容）',
+  summary: 'LLM AI 对话节点（不自动写 maxToken/temperature 避免服务端模型不兼容；支持图片/视频/音频/文档多模态开关）',
   requiredFields: ['modelId'],
-  optionalFields: { systemPrompt: 'string（兼容别名 prompt）', userChatInput: 'ref|string（兼容别名 question）', quoteQA: 'ref', history: 'number', isResponseAnswerText: 'boolean' },
+  optionalFields: {
+    systemPrompt: 'string（兼容别名 prompt）',
+    userChatInput: 'ref|string（兼容别名 question）',
+    quoteQA: 'ref',
+    history: 'number',
+    isResponseAnswerText: 'boolean',
+    vision: 'boolean（图片视觉理解开关，映射 aiChatVision，兼容别名 aiChatVision）',
+    video: 'boolean（原生视频理解开关，映射 aiChatVideo，兼容别名 aiChatVideo）',
+    audio: 'boolean（音频理解开关，映射 aiChatAudio，兼容别名 aiChatAudio）',
+    extractFiles: 'boolean（文档解析提取开关，映射 aiChatExtractFiles，兼容别名 aiChatExtractFiles）',
+    fileUrlList: 'ref|ref[]（多模态文件/视频/图片引用列表，如 "n_start:userFiles" 或 ["n_start:userFiles","n_ext:videoFiles"]，兼容别名 files）',
+  },
   refFields: ['userChatInput', 'question', 'quoteQA'],
   outputs: ['answerText', 'history'],
-  example: { id: 'n_chat', type: 'chat', modelId: '<24位ObjectId>', systemPrompt: '你是专业助手', userChatInput: 'n_start:userChatInput' },
-  build: (id, o) =>
-    baseNode(
+  example: {
+    id: 'n_chat',
+    type: 'chat',
+    modelId: '<24位ObjectId>',
+    systemPrompt: '你是专业助手',
+    userChatInput: 'n_start:userChatInput',
+    vision: true,
+    fileUrlList: 'n_start:userFiles',
+  },
+  build: (id, o) => {
+    const vision = o.vision ?? o.aiChatVision;
+    const video = o.video ?? o.aiChatVideo;
+    const audio = o.audio ?? o.aiChatAudio;
+    const extractFiles = o.extractFiles ?? o.aiChatExtractFiles;
+    const rawFiles = o.fileUrlList ?? o.files;
+    const multimodalInputs: FlowNodeIO[] = [
+      ...(vision !== undefined
+        ? [{ key: 'aiChatVision', label: '', valueType: 'boolean', renderTypeList: ['hidden'], selectedType: 'hidden', value: Boolean(vision) }]
+        : []),
+      ...(video !== undefined
+        ? [{ key: 'aiChatVideo', label: '', valueType: 'boolean', renderTypeList: ['hidden'], selectedType: 'hidden', value: Boolean(video) }]
+        : []),
+      ...(audio !== undefined
+        ? [{ key: 'aiChatAudio', label: '', valueType: 'boolean', renderTypeList: ['hidden'], selectedType: 'hidden', value: Boolean(audio) }]
+        : []),
+      ...(extractFiles !== undefined
+        ? [{ key: 'aiChatExtractFiles', label: '', valueType: 'boolean', renderTypeList: ['hidden'], selectedType: 'hidden', value: Boolean(extractFiles) }]
+        : []),
+      ...(rawFiles !== undefined
+        ? [
+            {
+              key: 'fileUrlList',
+              label: '文件链接',
+              valueType: 'arrayString',
+              renderTypeList: ['reference'],
+              selectedType: 'reference',
+              required: false,
+              value: normalizeMultiRefList(rawFiles),
+            },
+          ]
+        : []),
+    ];
+    return baseNode(
       id,
       'chatNode',
       'AI 对话',
@@ -332,6 +404,7 @@ defineNode({
         { key: 'modelId', label: 'AI 模型', valueType: 'string', renderTypeList: ['selectLLMModel', 'reference'], required: true, value: o.modelId ?? '' },
         { key: 'systemPrompt', label: '系统提示词', valueType: 'string', renderTypeList: ['textarea'], value: o.systemPrompt ?? o.prompt ?? '' },
         { key: 'history', label: '聊天记录', valueType: 'chatHistory', renderTypeList: ['numberInput', 'reference'], value: o.history ?? 6 },
+        ...multimodalInputs,
         refInput('userChatInput', '用户问题', 'string', o.userChatInput ?? o.question ?? ['n_start', 'userChatInput']),
         ...(o.quoteQA ? [refInput('quoteQA', '引用内容', 'datasetQuote', o.quoteQA, false)] : []),
         { key: 'isResponseAnswerText', label: '返回AI内容', valueType: 'boolean', renderTypeList: ['hidden'], value: o.isResponseAnswerText ?? true },
@@ -340,7 +413,8 @@ defineNode({
         { key: 'answerText', label: 'AI 回复', valueType: 'string', type: 'static' },
         { key: 'history', label: '新的上下文', valueType: 'chatHistory', type: 'static' },
       ],
-    ),
+    );
+  },
 });
 
 defineNode({

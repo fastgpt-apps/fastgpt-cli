@@ -64,6 +64,36 @@ export function resolveApiKey(accountHome: string, accountName: string | null, e
   return { key: null, source: null, path: homeKey };
 }
 
+/** A54：兼容 FastGPT 不同版本 /api/core/ai/model/list 返回直接数组或 { models, providers } / { list } 对象包装 */
+export function extractModelList(raw: unknown): {
+  models: Array<{ model?: string; name?: string; type?: string; provider?: string; [k: string]: unknown }>;
+  providerCount?: number;
+} {
+  if (raw === null || raw === undefined) return { models: [] };
+  if (Array.isArray(raw)) {
+    return { models: raw as Array<{ model?: string; name?: string; type?: string; provider?: string }> };
+  }
+  if (typeof raw === 'object') {
+    const rec = raw as Record<string, unknown>;
+    const providerCount = Array.isArray(rec.providers) ? rec.providers.length : undefined;
+    for (const key of ['models', 'list', 'data'] as const) {
+      if (Array.isArray(rec[key])) {
+        return {
+          models: rec[key] as Array<{ model?: string; name?: string; type?: string; provider?: string }>,
+          ...(providerCount !== undefined ? { providerCount } : {}),
+        };
+      }
+    }
+    throw cliError('api_error', {
+      message: '模型列表接口返回了非预期的对象结构（缺少 models/list 数组）',
+      details: { keys: Object.keys(rec).slice(0, 20) },
+    });
+  }
+  throw cliError('api_error', {
+    message: `模型列表接口返回了非预期类型（${typeof raw}）`,
+  });
+}
+
 export function registerEnvDomain(): void {
   defineCommand({
     name: 'env init',
@@ -420,13 +450,24 @@ export function registerEnvDomain(): void {
       const client = new FastGPTClient(acc.home);
 
       if (action === 'ls' || action === 'list') {
-        const list = (await client.get<Array<{ model?: string; name?: string; type?: string }>>('/api/core/ai/model/list')) ?? [];
+        const raw = await client.get<unknown>('/api/core/ai/model/list');
+        const { models: list, providerCount } = extractModelList(raw);
         const filtered = list.filter((m) => {
           if (flags.type && m.type !== flags.type) return false;
-          if (flags.name && !`${m.name ?? ''} ${m.model ?? ''}`.toLowerCase().includes(flags.name.toLowerCase())) return false;
+          if (
+            flags.name &&
+            !`${m.name ?? ''} ${m.model ?? ''} ${m.provider ?? ''}`.toLowerCase().includes(flags.name.toLowerCase())
+          ) {
+            return false;
+          }
           return true;
         });
-        return { ok: true, total: filtered.length, models: filtered };
+        return {
+          ok: true,
+          total: filtered.length,
+          ...(providerCount !== undefined ? { providerCount } : {}),
+          models: filtered,
+        };
       }
 
       if (action === 'id') {
