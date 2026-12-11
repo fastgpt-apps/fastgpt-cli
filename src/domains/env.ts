@@ -38,11 +38,43 @@ import { BlockerStore } from '../infra/blocker.ts';
 import { FastGPTClient } from '../infra/client.ts';
 import { pullDslSnapshotFromInstance } from '../infra/dsl-puller.ts';
 import { DslVersionStore } from '../infra/dsl-store.ts';
-import { ModelCatalogStore } from '../infra/model-catalog.ts';
+import { fetchModelCatalog, ModelCatalogStore, probeModelsAvailability } from '../infra/model-catalog.ts';
 
 function maskSecret(raw: string): string {
   if (raw.length <= 10) return '***';
   return `${raw.slice(0, 8)}...${raw.slice(-4)}`;
+}
+
+/** 查找同一 FastGPT 实例（相同 base）下已配置 OpenAPI Key 的其他本地账号（A70） */
+export function findSiblingApiKeyAccounts(
+  accountHome: string,
+  accountName: string | null,
+): Array<{ account: string; path: string; masked: string; key: string }> {
+  let currentBase = '';
+  try {
+    const cfg = JSON.parse(fs.readFileSync(path.join(accountHome, 'config.json'), 'utf8')) as { base?: string };
+    currentBase = typeof cfg.base === 'string' ? cfg.base.trim().replace(/\/+$/, '') : '';
+  } catch {
+    return [];
+  }
+  if (!currentBase) return [];
+
+  const out: Array<{ account: string; path: string; masked: string; key: string }> = [];
+  for (const acc of listAccounts()) {
+    if (acc.name === accountName) continue;
+    const otherBase = (acc.base ?? '').trim().replace(/\/+$/, '');
+    if (otherBase !== currentBase) continue;
+    const keyPath = path.join(acc.path, 'apikey');
+    try {
+      const key = fs.readFileSync(keyPath, 'utf8').trim();
+      if (key) {
+        out.push({ account: acc.name, path: keyPath, masked: maskSecret(key), key });
+      }
+    } catch {
+      /* ignore */
+    }
+  }
+  return out;
 }
 
 /** 读取当前账号的 OpenAPI Key（有账号绑定绝不回退 cwd，彻底杜绝多账号串区） */
@@ -382,26 +414,72 @@ export function registerEnvDomain(): void {
   defineCommand({
     name: 'env key',
     domain: 'env',
-    summary: '查看当前账号 OpenAPI Key 来源（脱敏）或创建新 Key',
+    summary: '查看当前账号 OpenAPI Key 来源（脱敏）、创建新 Key 或复用同实例账号 Key',
     offline: true,
-    positionals: [{ name: 'action', required: false, desc: 'show（默认）| create' }],
+    positionals: [
+      { name: 'action', required: false, desc: 'show（默认）| create | reuse' },
+      { name: 'fromAccount', required: false, desc: 'reuse 时指定同实例源账号名（同实例仅 1 个有 Key 账号时可省）' },
+    ],
     flags: z.object({
       name: z.string().default('fastgpt-cli').describe('create 时的密钥备注名'),
     }),
-    examples: ['fastgpt env key show', 'fastgpt env key create --name ci-runner'],
+    examples: ['fastgpt env key show', 'fastgpt env key create --name ci-runner', 'fastgpt env key reuse int'],
     async run({ args, flags, global }) {
       const acc = resolveAccount(global.account);
       const action = (args.action as string | undefined) ?? 'show';
 
       if (action === 'show') {
         const info = resolveApiKey(acc.home, acc.name);
+        const siblings = !info.key ? findSiblingApiKeyAccounts(acc.home, acc.name) : [];
         return {
           ok: true,
           account: acc.name ?? 'default',
           hasKey: Boolean(info.key),
           source: info.source,
           path: info.path,
-          ...(info.key ? { masked: maskSecret(info.key) } : { next: 'fastgpt env key create --name cli' }),
+          ...(info.key
+            ? { masked: maskSecret(info.key) }
+            : {
+                ...(siblings.length > 0
+                  ? {
+                      sameBaseKeyAccounts: siblings.map((s) => ({ account: s.account, masked: s.masked })),
+                      hint: `同实例账号「${siblings[0]!.account}」已有 OpenAPI Key，可直接复用或新建`,
+                      next: `fastgpt env key reuse ${siblings[0]!.account}`,
+                    }
+                  : { next: 'fastgpt env key create --name cli' }),
+              }),
+        };
+      }
+
+      if (action === 'reuse' || action === 'copy') {
+        const siblings = findSiblingApiKeyAccounts(acc.home, acc.name);
+        const fromName = typeof args.fromAccount === 'string' && args.fromAccount.trim() ? args.fromAccount.trim() : undefined;
+        let picked = fromName ? siblings.find((s) => s.account === fromName) : siblings.length === 1 ? siblings[0] : undefined;
+        if (!picked) {
+          if (siblings.length === 0) {
+            throw cliError('apikey_missing', {
+              message: '同实例其他账号均未配置 OpenAPI Key，无法复用',
+              hint: '请运行 fastgpt env key create --name cli 为当前账号新建 Key',
+              nextCommand: 'fastgpt env key create --name cli',
+            });
+          }
+          throw cliError('bad_usage', {
+            message: fromName
+              ? `未找到同实例且含 OpenAPI Key 的账号 "${fromName}"`
+              : `同实例存在多个含 OpenAPI Key 的账号，请指定源账号名`,
+            details: { availableAccounts: siblings.map((s) => ({ account: s.account, masked: s.masked })) },
+            nextCommand: `fastgpt env key reuse ${siblings[0]!.account}`,
+          });
+        }
+        ensureAccountHome(acc.home);
+        const keyPath = path.join(acc.home, 'apikey');
+        fs.writeFileSync(keyPath, picked.key + '\n', { mode: 0o600 });
+        return {
+          ok: true,
+          account: acc.name ?? 'default',
+          reusedFrom: picked.account,
+          savedTo: keyPath,
+          masked: picked.masked,
         };
       }
 
@@ -423,21 +501,28 @@ export function registerEnvDomain(): void {
         };
       }
 
-      throw cliError('bad_usage', { message: `未知操作：env key ${action}`, hint: '可用子操作：show | create' });
+      throw cliError('bad_usage', { message: `未知操作：env key ${action}`, hint: '可用子操作：show | create | reuse' });
     },
   });
 
   defineCommand({
     name: 'env model',
     domain: 'env',
-    summary: '查看实例模型列表或扫描/管理 24 位 modelId 账号级缓存（ls | id | clear-cache）',
+    summary: '查看实例模型与 24 位 modelId 目录（关联多模态能力，支持 --probe 实测通道可用性）',
     positionals: [{ name: 'action', required: false, desc: 'id（默认）| ls | clear-cache' }],
     flags: z.object({
-      type: z.enum(['llm', 'embedding', 'tts', 'stt', 'rerank']).optional().describe('ls 时按模型类型过滤'),
+      type: z.enum(['llm', 'embedding', 'tts', 'stt', 'rerank']).optional().describe('按模型类型过滤'),
       refresh: z.boolean().default(false).describe('id 时忽略缓存实时重扫'),
-      name: z.string().optional().describe('按名称子串过滤'),
+      name: z.string().optional().describe('按名称或厂商子串过滤'),
+      vision: z.boolean().default(false).describe('仅看支持图片理解（vision）的模型'),
+      video: z.boolean().default(false).describe('仅看支持视频理解（video）的模型'),
+      probe: z.boolean().default(false).describe('A68：对对话模型实时发起免落库通道探活，筛出 401/下线模型'),
     }),
-    examples: ['fastgpt env model id', 'fastgpt env model id --refresh', 'fastgpt env model ls --type llm'],
+    examples: [
+      'fastgpt env model id',
+      'fastgpt env model id --probe',
+      'fastgpt env model ls --type llm --video',
+    ],
     async run({ args, flags, global }) {
       const acc = resolveAccount(global.account);
       const store = new ModelCatalogStore(acc.home);
@@ -449,11 +534,13 @@ export function registerEnvDomain(): void {
 
       const client = new FastGPTClient(acc.home);
 
-      if (action === 'ls' || action === 'list') {
-        const raw = await client.get<unknown>('/api/core/ai/model/list');
-        const { models: list, providerCount } = extractModelList(raw);
-        const filtered = list.filter((m) => {
+      const filterModels = <T extends { name?: string; model?: string; provider?: string; type?: string; vision?: boolean; video?: boolean; config?: { vision?: boolean; video?: boolean } }>(
+        arr: T[],
+      ): T[] =>
+        arr.filter((m) => {
           if (flags.type && m.type !== flags.type) return false;
+          if (flags.vision && !(m.vision === true || m.config?.vision === true)) return false;
+          if (flags.video && !(m.video === true || m.config?.video === true)) return false;
           if (
             flags.name &&
             !`${m.name ?? ''} ${m.model ?? ''} ${m.provider ?? ''}`.toLowerCase().includes(flags.name.toLowerCase())
@@ -462,10 +549,31 @@ export function registerEnvDomain(): void {
           }
           return true;
         });
+
+      if (action === 'ls' || action === 'list') {
+        // A61：优先直拉 /api/core/ai/model/catalog（一次同时返回 24 位 modelId + 名称 + 多模态能力），旧版回退 model/list
+        const catalog = await fetchModelCatalog(client);
+        if (catalog && catalog.length > 0) {
+          const filtered = filterModels(catalog);
+          return {
+            ok: true,
+            source: 'catalog',
+            total: filtered.length,
+            hasModelIds: true,
+            models: filtered,
+          };
+        }
+
+        const raw = await client.get<unknown>('/api/core/ai/model/list');
+        const { models: list, providerCount } = extractModelList(raw);
+        const filtered = filterModels(list);
         return {
           ok: true,
+          source: 'list',
           total: filtered.length,
+          hasModelIds: false,
           ...(providerCount !== undefined ? { providerCount } : {}),
+          hint: '当前实例 /api/core/ai/model/list 不含 24 位 modelId，工作流所需 modelId 请用 fastgpt env model id 查看',
           models: filtered,
         };
       }
@@ -477,13 +585,39 @@ export function registerEnvDomain(): void {
           const blocker = new BlockerStore(acc.home);
           if (blocker.get()?.code === 'model_id_unavailable') blocker.clear();
         }
+        const filtered = filterModels(scanned.models);
+        if (flags.probe) {
+          const probeResults = await probeModelsAvailability(client, filtered);
+          const probeById = new Map(probeResults.map((p) => [p.modelId, p]));
+          const enriched = filtered.map((m) => {
+            const p = probeById.get(m.modelId);
+            return {
+              ...m,
+              probeStatus: p?.status ?? 'skipped',
+              ...(p ? { probeElapsedMs: p.elapsedMs } : {}),
+              ...(p?.error ? { probeError: p.error } : {}),
+              ...(p?.reason ? { probeReason: p.reason } : {}),
+            };
+          });
+          return {
+            ok: true,
+            account: acc.name ?? 'default',
+            source: scanned.source,
+            scannedAt: scanned.scannedAt,
+            probed: true,
+            count: enriched.length,
+            availableCount: probeResults.filter((p) => p.status === 'ok').length,
+            failedCount: probeResults.filter((p) => p.status === 'failed').length,
+            models: enriched,
+          };
+        }
         return {
           ok: true,
           account: acc.name ?? 'default',
           source: scanned.source,
           scannedAt: scanned.scannedAt,
-          count: scanned.models.length,
-          models: scanned.models,
+          count: filtered.length,
+          models: filtered,
         };
       }
 

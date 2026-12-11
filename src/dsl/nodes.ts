@@ -525,7 +525,13 @@ defineNode({
   category: 'dataset',
   summary: '知识库检索节点（4.18 标准 datasetSearchInput，支持相似度/limit/商业版 tagFilter）',
   requiredFields: ['datasets'],
-  optionalFields: { query: 'ref|string（兼容别名 question）', similarity: 'number(0~1)', limit: 'number', tagFilter: 'object' },
+  optionalFields: {
+    query: 'ref|string（兼容别名 question）',
+    similarity: 'number(0~1)',
+    limit: 'number',
+    tagFilter:
+      'object（4.17+ 结构化过滤 { open: true, conditions: [{ field:"tag", tag:"维度名", tagType:"array|string|number|datetime", op:"$contains|$in|$eq|$gt|$lt", value:... }] }；array 多值/权限标签请用 "$contains"，避免 "$in" 漏召回）',
+  },
   refFields: ['query', 'question'],
   outputs: ['quoteQA'],
   example: { id: 'n_kb', type: 'datasetSearch', datasets: ['<kbId>'], query: 'n_start:userChatInput', similarity: 0.4, limit: 1500 },

@@ -14,7 +14,18 @@ import { buildFromDsl, edge, getNodeSchema, normalizeMultiRefList, type FlowNode
 import { applyScheduleFlags, inferAppType } from '../src/domains/wf.ts';
 import { classifyLogOutcome, collectFailedTraceNodes, executeAppOnce, extractAnswerText, extractPluginOutput, parseJsonVars } from '../src/domains/run.ts';
 import { coerceTagValue, parseTagOptionsList, parseTagPairs, resolveTagPayload, type DatasetTagMeta } from '../src/domains/kb.ts';
-import { extractModelList } from '../src/domains/env.ts';
+import { extractModelList, findSiblingApiKeyAccounts } from '../src/domains/env.ts';
+import {
+  ModelCatalogStore,
+  parseModelCatalogResponse,
+  probeModelsAvailability,
+} from '../src/infra/model-catalog.ts';
+import {
+  executeShareChatOnce,
+  normalizeHookUrl,
+  parseShareSseResponse,
+  warnIfHookBlocksAnonymous,
+} from '../src/infra/share.ts';
 import { appendJsonl, loadBatchTasks, loadCompletedIds, runConcurrentBatch } from '../src/infra/batch.ts';
 import { FastGPTClient, isTransientNetworkError } from '../src/infra/client.ts';
 import {
@@ -2236,4 +2247,581 @@ describe('2026-12-09/10 新上报问题回归测试 (A42–A56)', () => {
       fs.rmSync(tmpHome, { recursive: true, force: true });
     }
   }, 30_000);
+});
+
+describe('2026-12-11 新上报问题回归测试 (A57–A70)', () => {
+  async function runCliLocal(args: string[], envExtra: Record<string, string>) {
+    const proc = Bun.spawn(['bun', 'src/index.ts', ...args], {
+      stdout: 'pipe',
+      stderr: 'pipe',
+      env: { ...process.env, ...envExtra },
+    });
+    const stdout = await new Response(proc.stdout).text();
+    const stderr = await new Response(proc.stderr).text();
+    const exitCode = await proc.exited;
+    let json: any = null;
+    try {
+      json = JSON.parse(stdout);
+    } catch {
+      /* ignore */
+    }
+    return { exitCode, stdout, stderr, json };
+  }
+
+  test('A64: stdout 管道输出超 200KB 大 JSON 不截断（flushStdout 排空保护）', async () => {
+    const bigDocs = Array.from({ length: 400 }, (_, i) => ({
+      _id: `doc_${String(i).padStart(4, '0')}`,
+      name: `企微群聊记录_${i}_${'长文本填充测试内容'.repeat(12)}`,
+      type: 'file',
+      dataAmount: i + 1,
+      tags: ['群聊', '生产使用', `组_${i % 10}`],
+    }));
+    const server = Bun.serve({
+      port: 0,
+      fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === '/api/core/dataset/collection/listV2') {
+          return Response.json({ code: 200, data: { total: bigDocs.length, list: bigDocs } });
+        }
+        return Response.json({ code: 200, data: {} });
+      },
+    });
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'fgpt-a64-'));
+    try {
+      const client = new FastGPTClient(tmpHome);
+      client.saveConfig({ base: `http://127.0.0.1:${server.port}` });
+      fs.writeFileSync(path.join(tmpHome, 'cookies.json'), JSON.stringify({ fastgpt_token: 'mock' }));
+
+      const r = await runCliLocal(['kb', 'doc', 'ls', 'kb_big', '--size', '400'], { FASTGPT_HOME: tmpHome });
+      expect(r.exitCode).toBe(0);
+      expect(Buffer.byteLength(r.stdout, 'utf8')).toBeGreaterThan(150_000);
+      expect(r.json?.ok).toBe(true);
+      expect(r.json?.docs?.length).toBe(400);
+      expect(r.json?.docs?.[399]?.id).toBe('doc_0399');
+    } finally {
+      server.stop(true);
+      fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
+
+  test('A59/A60/A65/A66/A67: code 丢参修复、源码 {{var}} 预替换陷阱、开场白占位符、array $in 陷阱与 inputGuide.textList 告警', () => {
+    const nodes: FlowNode[] = [
+      {
+        nodeId: 'n_start',
+        name: '流程开始',
+        flowNodeType: 'workflowStart',
+        position: { x: 0, y: 0 },
+        inputs: [],
+        outputs: [{ id: 'userChatInput', key: 'userChatInput', valueType: 'string', type: 'static' }],
+      },
+      {
+        nodeId: 'n_code',
+        name: '规则判断',
+        flowNodeType: 'code',
+        position: { x: 200, y: 0 },
+        inputs: [
+          { key: 'codeType', valueType: 'string', renderTypeList: ['hidden'], value: 'js' },
+          {
+            key: 'code',
+            valueType: 'string',
+            renderTypeList: ['custom'],
+            value: `function main({ bizType }) { if (bizType === '{{devicestype}}') return { out: '' }; return { out: bizType }; }`,
+          },
+          // A65: canEdit=false 且 label 为空
+          {
+            key: 'bizType',
+            label: '',
+            valueType: 'string',
+            selectedType: 'reference',
+            renderTypeList: ['reference'],
+            value: ['n_start', 'userChatInput'],
+            canEdit: false,
+          },
+        ],
+        outputs: [{ id: 'out', key: 'out', valueType: 'string', type: 'dynamic' }],
+      },
+      {
+        nodeId: 'n_kb',
+        name: '知识库搜索',
+        flowNodeType: 'datasetSearchNode',
+        position: { x: 400, y: 0 },
+        inputs: [
+          { key: 'datasets', valueType: 'selectDataset', value: [{ datasetId: 'kb1' }] },
+          { key: 'datasetSearchInput', valueType: 'string', value: ['n_code', 'out'] },
+          {
+            key: 'collectionFilterMatch',
+            valueType: 'any',
+            value: {
+              open: true,
+              conditions: [{ field: 'tag', tag: 'default_tag', tagType: 'array', op: '$in', value: ['张三'] }],
+            },
+          },
+        ],
+        outputs: [{ id: 'quoteQA', key: 'quoteQA', valueType: 'datasetQuote', type: 'static' }],
+      },
+    ];
+    const edges = [edge('n_start', 'n_code'), edge('n_code', 'n_kb')];
+    const chatConfig = {
+      variables: [{ key: 'devicestype', label: '设备类型', valueType: 'string' }],
+      welcomeText: '您好{{username}}，我是小依',
+      welcomeConfig: { welcomeText: '欢迎 {{username}}' },
+      chatInputGuide: { open: true, textList: [{ text: '查报价' }] },
+    };
+
+    const res = validateWorkflow(nodes, edges, { chatConfig });
+    expect(res.ok).toBe(true);
+    // A65：自动补齐 canEdit: true 与 label: 'bizType'，同时发 warning
+    const fixedBiz = res.nodes.find((n) => n.nodeId === 'n_code')!.inputs.find((i) => i.key === 'bizType')!;
+    expect(fixedBiz.canEdit).toBe(true);
+    expect(fixedBiz.label).toBe('bizType');
+    expect(res.issues.some((i) => i.code === 'code_custom_input_missing_can_edit')).toBe(true);
+    expect(res.issues.some((i) => i.code === 'code_custom_input_empty_label')).toBe(true);
+    // A59：code 源码 {{devicestype}} 预替换陷阱
+    expect(res.issues.some((i) => i.code === 'code_template_var_trap')).toBe(true);
+    // A60：welcomeText & welcomeConfig.welcomeText 占位符裸露
+    expect(res.issues.filter((i) => i.code === 'welcome_text_uninterpolated_var').length).toBe(2);
+    // A66：array 标签用 $in 告警
+    expect(res.issues.some((i) => i.code === 'tag_filter_array_in_trap')).toBe(true);
+    // A67：chatInputGuide.textList 静默丢弃告警
+    expect(res.issues.some((i) => i.code === 'input_guide_textlist_ignored')).toBe(true);
+
+    // A66 schema 文档含 $contains 说明
+    const dsSchema = getNodeSchema('datasetSearch') as any;
+    expect(String(dsSchema.optionalFields?.tagFilter)).toContain('$contains');
+  });
+
+  test('A62/A69: diffWorkflow 过滤 datasets 展示字段、nodeStyle、隐藏输入 null/undefined 与默认 fileSelectConfig 假差异', () => {
+    const submittedNode: FlowNode & Record<string, unknown> = {
+      nodeId: 'n_kb',
+      name: '知识库搜索',
+      flowNodeType: 'datasetSearchNode',
+      position: { x: 0, y: 0 },
+      nodeStyle: { width: 420, height: 300 },
+      inputs: [
+        { key: 'datasets', valueType: 'selectDataset', value: [{ datasetId: 'kb1', name: '旧名' }] },
+        { key: 'rerankModelId', valueType: 'string', selectedType: 'hidden', renderTypeList: ['hidden'], value: undefined },
+      ],
+      outputs: [{ id: 'quoteQA', key: 'quoteQA', valueType: 'datasetQuote' }],
+    };
+    const storedNode: FlowNode = {
+      nodeId: 'n_kb',
+      name: '知识库搜索',
+      flowNodeType: 'datasetSearchNode',
+      position: { x: 0, y: 0 },
+      inputs: [
+        {
+          key: 'datasets',
+          valueType: 'selectDataset',
+          value: [{ avatar: '/imgs/kb.svg', datasetId: 'kb1', name: '新名', vectorModel: { model: 'v3' } }],
+        },
+        { key: 'rerankModelId', valueType: 'string', selectedType: 'hidden', renderTypeList: ['hidden'], value: null },
+      ],
+      outputs: [{ id: 'quoteQA', key: 'quoteQA', valueType: 'datasetQuote' }],
+    };
+
+    const dClean = diffWorkflow(
+      {
+        nodes: [submittedNode],
+        edges: [],
+        chatConfig: { fileSelectConfig: { canSelectFile: false, canSelectImg: false } },
+      },
+      {
+        nodes: [storedNode],
+        edges: [],
+        chatConfig: {
+          fileSelectConfig: {
+            canSelectFile: false,
+            canSelectImg: false,
+            canSelectVideo: false,
+            canSelectAudio: false,
+            maxFiles: 10,
+          },
+        },
+      },
+    );
+    expect(dClean.verdict).toBe('clean');
+    expect(dClean.stripped).toEqual([]);
+    expect(dClean.changed).toEqual([]);
+    expect(dClean.whitelistedCount).toBeGreaterThanOrEqual(4);
+
+    // 真实修改 canSelectVideo=true 必须精准检出 changed
+    const dReal = diffWorkflow(
+      { nodes: [submittedNode], edges: [], chatConfig: { fileSelectConfig: { canSelectVideo: true } } },
+      { nodes: [storedNode], edges: [], chatConfig: { fileSelectConfig: { canSelectVideo: false } } },
+    );
+    expect(dReal.changed).toContain('chatConfig.fileSelectConfig');
+  });
+
+  test('A57/A58: wf share CRUD + hookUrl 规范化 + 匿名告警 + run --share 无登录态端到端验证', async () => {
+    expect(normalizeHookUrl('  https://auth.example.com///  ')).toBe('https://auth.example.com');
+    expect(warnIfHookBlocksAnonymous('https://auth.example.com', false)).toContain('401');
+    expect(warnIfHookBlocksAnonymous('https://auth.example.com', true)).toBeUndefined();
+
+    const parsedSse = parseShareSseResponse(
+      'event: answer\ndata: {"choices":[{"delta":{"content":"你好"}}]}\n\nevent: answer\ndata: {"choices":[{"delta":{"content":"世界"}}]}\n',
+    );
+    expect(parsedSse.answer).toBe('你好世界');
+
+    let shares: any[] = [];
+    let lastShareReqHadCookie = false;
+    let initAllowAnonymous = true;
+
+    const server = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === '/api/support/outLink/list') {
+          return Response.json({ code: 200, data: shares });
+        }
+        if (url.pathname === '/api/support/outLink/create') {
+          const body = (await req.json()) as any;
+          const rec = { _id: 'ol_1', shareId: 'sh_abc123', ...body };
+          shares.push(rec);
+          return Response.json({ code: 200, data: rec.shareId });
+        }
+        if (url.pathname === '/api/support/outLink/update') {
+          const body = (await req.json()) as any;
+          shares = shares.map((s) => (s._id === body._id ? { ...s, ...body } : s));
+          return Response.json({ code: 200, data: null });
+        }
+        if (url.pathname === '/api/support/outLink/delete') {
+          const id = url.searchParams.get('id');
+          shares = shares.filter((s) => s._id !== id);
+          return Response.json({ code: 200, data: null });
+        }
+        if (url.pathname === '/api/core/chat/outLink/init') {
+          lastShareReqHadCookie = Boolean(req.headers.get('cookie'));
+          if (!initAllowAnonymous) {
+            return Response.json({ code: 401, statusText: 'unAuthorization', message: '无操作权限' }, { status: 401 });
+          }
+          return Response.json({
+            code: 200,
+            data: {
+              app: { name: '免登录助手', chatConfig: { welcomeText: '您好{{username}}' } },
+              variables: { source: 'share' },
+            },
+          });
+        }
+        if (url.pathname === '/api/v2/chat/completions') {
+          lastShareReqHadCookie = lastShareReqHadCookie || Boolean(req.headers.get('cookie'));
+          const sse = [
+            'event: answer',
+            'data: {"choices":[{"delta":{"content":"收到设备报修"}}]}',
+            '',
+            'data: [DONE]',
+            '',
+          ].join('\n');
+          return new Response(sse, { headers: { 'Content-Type': 'text/event-stream' } });
+        }
+        return Response.json({ code: 200, data: {} });
+      },
+    });
+
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'fgpt-a57-'));
+    try {
+      const client = new FastGPTClient(tmpHome);
+      client.saveConfig({ base: `http://127.0.0.1:${server.port}` });
+      fs.writeFileSync(path.join(tmpHome, 'cookies.json'), JSON.stringify({ fastgpt_token: 'admin_cookie' }));
+      const env = { FASTGPT_HOME: tmpHome };
+
+      // 1. wf share create（带前导空格和尾斜杠的 hookUrl，并触发 allowAnonymous=false 风险告警）
+      const c1 = await runCliLocal(
+        [
+          'wf', 'share', 'create', 'app_1',
+          '--name', '企微免登',
+          '--hook-url', '  https://auth.example.com/// ',
+          '--allow-anonymous', 'false',
+        ],
+        env,
+      );
+      expect(c1.exitCode).toBe(0);
+      expect(c1.json.shareId).toBe('sh_abc123');
+      expect(c1.json.hookUrl).toBe('https://auth.example.com');
+      expect(c1.json.warning).toContain('401');
+
+      // 2. wf share update 修正 allowAnonymous=true
+      const u1 = await runCliLocal(['wf', 'share', 'update', 'sh_abc123', '--app', 'app_1', '--allow-anonymous', 'true'], env);
+      expect(u1.exitCode).toBe(0);
+      expect(u1.json.allowAnonymous).toBe(true);
+      expect(u1.json.warning).toBeUndefined();
+
+      // 3. A58: run --share 严格无 Cookie（即便账号有 admin_cookie 也不携带），且检出 welcomeText 裸露 {{username}}
+      const rShare = await runCliLocal(
+        ['run', '--share', 'sh_abc123', '--auth-token', 'tok_u1', '--vars', '{"devicetype":"AIO"}', '-q', '设备坏了'],
+        env,
+      );
+      expect(rShare.exitCode).toBe(0);
+      expect(lastShareReqHadCookie).toBe(false);
+      expect(rShare.json.ok).toBe(true);
+      expect(rShare.json.initOk).toBe(true);
+      expect(rShare.json.welcomeTextHasRawPlaceholder).toBe(true);
+      expect(rShare.json.answer).toBe('收到设备报修');
+
+      // 4. 无登录 401 阻断也能清晰测出
+      initAllowAnonymous = false;
+      const rBlocked = await executeShareChatOnce({
+        base: `http://127.0.0.1:${server.port}`,
+        shareId: 'sh_abc123',
+        question: 'hi',
+      });
+      expect(rBlocked.ok).toBe(false);
+      expect(rBlocked.initOk).toBe(false);
+      expect(rBlocked.hint).toContain('allowAnonymous');
+
+      // 5. wf share rm --confirm 清理
+      const rm1 = await runCliLocal(['wf', 'share', 'rm', 'sh_abc123', '--app', 'app_1', '--confirm'], env);
+      expect(rm1.exitCode).toBe(0);
+      expect(shares.length).toBe(0);
+    } finally {
+      server.stop(true);
+      fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
+
+  test('A61/A68: /api/core/ai/model/catalog 合并输出 24 位 modelId+多模态能力、questionGuide.modelId 校验与通道探活', async () => {
+    const idOk = '6af17008d213b52401c04fd0';
+    const id401 = '6af1702ed213b52401c0515e';
+    const idEmb = '6af16ffdd213b52401c04f36';
+    const parsed = parseModelCatalogResponse({
+      data: {
+        models: [
+          { modelId: idOk, name: 'qwen3.7-flash', type: 'llm', provider: 'Qwen', isActive: true, config: { vision: true, video: true } },
+          { modelId: id401, name: 'deepseek-v4-flash', type: 'llm', provider: 'DeepSeek', isActive: true, config: { vision: false } },
+          { modelId: idEmb, name: 'text-embedding-v3', type: 'embedding', provider: 'Qwen', isActive: true },
+        ],
+      },
+    });
+    expect(parsed.length).toBe(3);
+    expect(parsed[0]?.video).toBe(true);
+
+    const server = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === '/api/core/ai/model/catalog') {
+          return Response.json({
+            code: 200,
+            data: {
+              data: {
+                models: [
+                  { modelId: idOk, name: 'qwen3.7-flash', type: 'llm', provider: 'Qwen', isActive: true, config: { vision: true, video: true } },
+                  { modelId: id401, name: 'deepseek-v4-flash', type: 'llm', provider: 'DeepSeek', isActive: true, config: { vision: false } },
+                  { modelId: idEmb, name: 'text-embedding-v3', type: 'embedding', provider: 'Qwen', isActive: true },
+                ],
+              },
+            },
+          });
+        }
+        if (url.pathname === '/api/core/app/listV2') {
+          return Response.json({ code: 200, data: { list: [{ _id: 'app_host', type: 'advanced', name: '宿主' }] } });
+        }
+        if (url.pathname === '/api/core/chat/chatTest') {
+          const body = (await req.json()) as any;
+          const mid = body.nodes?.find((n: any) => n.flowNodeType === 'chatNode')?.inputs?.find((i: any) => i.key === 'modelId')?.value;
+          if (mid === id401) {
+            return new Response(
+              'event: flowNodeResponse\ndata: {"nodeId":"n_chat","errorText":"401 The model does not exist"}\n\nevent: answer\ndata: {"choices":[{"delta":{"role":"assistant","content":null},"finish_reason":"stop"}]}\n\n',
+              { headers: { 'Content-Type': 'text/event-stream' } },
+            );
+          }
+          return new Response(
+            'event: answer\ndata: {"choices":[{"delta":{"content":"OK"}}]}\n\n',
+            { headers: { 'Content-Type': 'text/event-stream' } },
+          );
+        }
+        return Response.json({ code: 200, data: {} });
+      },
+    });
+
+    const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), 'fgpt-a61-'));
+    try {
+      const client = new FastGPTClient(tmpHome);
+      client.saveConfig({ base: `http://127.0.0.1:${server.port}` });
+      fs.writeFileSync(path.join(tmpHome, 'cookies.json'), JSON.stringify({ fastgpt_token: 'mock' }));
+
+      const store = new ModelCatalogStore(tmpHome);
+      const scanned = await store.scanFromTeam(client, { refresh: true });
+      expect(scanned.source).toBe('catalog');
+      expect(scanned.models[0]?.modelId).toBe(idOk);
+      expect(scanned.models[0]?.video).toBe(true);
+
+      const probes = await probeModelsAvailability(client, scanned.models);
+      expect(probes.find((p) => p.modelId === idOk)?.status).toBe('ok');
+      expect(probes.find((p) => p.modelId === id401)?.status).toBe('failed');
+      expect(probes.find((p) => p.modelId === id401)?.error).toContain('401');
+      expect(probes.find((p) => p.modelId === idEmb)?.status).toBe('skipped');
+
+      // CLI: wf check 拦截 chatConfig.questionGuide.modelId 无效以及 --probe-model 拦截 401 模型
+      const wf401 = path.join(tmpHome, 'wf_401.json');
+      fs.writeFileSync(
+        wf401,
+        JSON.stringify({
+          nodes: [
+            { id: 'n_start', type: 'start' },
+            { id: 'n_chat', type: 'chat', modelId: id401, question: 'n_start:userChatInput' },
+          ],
+          edges: [['n_start', 'n_chat']],
+          chatConfig: { questionGuide: { open: true, modelId: idOk } },
+        }),
+      );
+      const env = { FASTGPT_HOME: tmpHome };
+      const chkCatalog = await runCliLocal(['wf', 'check', wf401], env);
+      expect(chkCatalog.exitCode).toBe(0);
+      expect(chkCatalog.json.modelCheckLevel).toBe('catalog');
+
+      const chkProbe = await runCliLocal(['wf', 'check', wf401, '--probe-model'], env);
+      expect(chkProbe.exitCode).toBe(2);
+      expect(chkProbe.json.error.message).toContain('401');
+
+      // questionGuide.modelId 填了不存在的 24 位 ID 应直接拦死
+      const wfBadQg = path.join(tmpHome, 'wf_bad_qg.json');
+      fs.writeFileSync(
+        wfBadQg,
+        JSON.stringify({
+          nodes: [{ id: 'n_start', type: 'start' }, { id: 'n_ans', type: 'answer', text: 'ok' }],
+          edges: [['n_start', 'n_ans']],
+          chatConfig: { questionGuide: { open: true, modelId: 'aaaaaaaaaaaaaaaaaaaaaaaa' } },
+        }),
+      );
+      const chkQg = await runCliLocal(['wf', 'check', wfBadQg], env);
+      expect(chkQg.exitCode).toBe(2);
+      expect(chkQg.json.error.details.missingModels[0]).toContain('chatConfig.questionGuide');
+    } finally {
+      server.stop(true);
+      fs.rmSync(tmpHome, { recursive: true, force: true });
+    }
+  });
+
+  test('A63/A67/A70: iam access ls & --copy-from、wf guide 幂等同步、kb search 高级检索与同实例 Key 复用', async () => {
+    let guides: Array<{ _id: string; text: string }> = [
+      { _id: 'g1', text: '旧词条1' },
+      { _id: 'g2', text: '保留词条' },
+    ];
+    let lastSearchBody: any = null;
+    let updatedAppClbs: any[] = [];
+
+    const server = Bun.serve({
+      port: 0,
+      async fetch(req) {
+        const url = new URL(req.url);
+        if (url.pathname === '/api/proApi/core/app/collaborator/list') {
+          const aid = url.searchParams.get('appId');
+          if (aid === 'app_src') {
+            return Response.json({ code: 200, data: { clbs: [{ tmbId: 'u1', permission: 6 }, { tmbId: 'u2', permission: 4 }] } });
+          }
+          return Response.json({ code: 200, data: { clbs: [{ tmbId: 'owner', permission: 7 }] } });
+        }
+        if (url.pathname === '/api/proApi/core/app/collaborator/update') {
+          const body = (await req.json()) as any;
+          updatedAppClbs = body.collaborators;
+          return Response.json({ code: 200, data: null });
+        }
+        if (url.pathname === '/api/core/chat/inputGuide/list') {
+          return Response.json({ code: 200, data: { total: guides.length, list: guides } });
+        }
+        if (url.pathname === '/api/core/chat/inputGuide/create') {
+          const body = (await req.json()) as { textList: string[] };
+          for (const t of body.textList) guides.push({ _id: `g_${guides.length + 1}`, text: t });
+          return Response.json({ code: 200, data: null });
+        }
+        if (url.pathname === '/api/core/chat/inputGuide/delete') {
+          const body = (await req.json()) as { dataIdList: string[] };
+          guides = guides.filter((g) => !body.dataIdList.includes(g._id));
+          return Response.json({ code: 200, data: null });
+        }
+        if (url.pathname === '/api/core/dataset/searchTest') {
+          lastSearchBody = await req.json();
+          return Response.json({
+            code: 200,
+            data: {
+              searchMode: lastSearchBody.searchMode,
+              usingReRank: lastSearchBody.usingReRank,
+              list: [
+                {
+                  id: 'chunk_1',
+                  collectionId: 'col_1',
+                  sourceName: '群聊.md',
+                  q: '麦普恩报价',
+                  score: [{ type: 'embedding', value: 0.85 }, { type: 'rrf', value: 0.91 }],
+                },
+              ],
+            },
+          });
+        }
+        return Response.json({ code: 200, data: {} });
+      },
+    });
+
+    const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'fgpt-a70-'));
+    const accA = path.join(tmpRoot, 'accounts', 'accA');
+    const accB = path.join(tmpRoot, 'accounts', 'accB');
+    fs.mkdirSync(accA, { recursive: true });
+    fs.mkdirSync(accB, { recursive: true });
+    const base = `http://127.0.0.1:${server.port}`;
+    fs.writeFileSync(path.join(accA, 'config.json'), JSON.stringify({ base }));
+    fs.writeFileSync(path.join(accA, 'cookies.json'), JSON.stringify({ fastgpt_token: 'tokA' }));
+    fs.writeFileSync(path.join(accA, 'apikey'), 'fastgpt-sibling-secret-key-1234\n');
+    fs.writeFileSync(path.join(accB, 'config.json'), JSON.stringify({ base }));
+    fs.writeFileSync(path.join(accB, 'cookies.json'), JSON.stringify({ fastgpt_token: 'tokB' }));
+
+    try {
+      const env = { FASTGPT_HOME: tmpRoot };
+
+      // 1. A63: iam access ls app <id> + --copy-from <src>
+      const iamLs = await runCliLocal(['--account', 'accA', 'iam', 'access', 'ls', 'app', 'app_src'], env);
+      expect(iamLs.exitCode).toBe(0);
+      expect(iamLs.json.collaborators.length).toBe(2);
+
+      const iamCopy = await runCliLocal(['--account', 'accA', 'iam', 'access', 'app', 'app_dst', '--copy-from', 'app_src'], env);
+      expect(iamCopy.exitCode).toBe(0);
+      expect(updatedAppClbs.map((x) => `${x.tmbId}:${x.permission}`).sort()).toEqual(['owner:7', 'u1:6', 'u2:4']);
+
+      // 2. A67: wf guide sync 幂等同步（删旧留新）
+      const guideFile = path.join(tmpRoot, 'guides.txt');
+      fs.writeFileSync(guideFile, '# comment\n保留词条\n新词条A\n新词条B\n');
+      const gSync = await runCliLocal(['--account', 'accA', 'wf', 'guide', 'sync', 'app_1', '--file', guideFile], env);
+      expect(gSync.exitCode).toBe(0);
+      expect(gSync.json.addedCount).toBe(2);
+      expect(gSync.json.removedCount).toBe(1);
+      expect(gSync.json.keptCount).toBe(1);
+      expect(guides.map((g) => g.text).sort()).toEqual(['保留词条', '新词条A', '新词条B']);
+
+      // 3. A70: kb search 透传 --search-mode / --rerank / --tag-filter 并返回细粒度分数与 A66 warning
+      const ks = await runCliLocal(
+        [
+          '--account', 'accA',
+          'kb', 'search', 'kb_1', '麦普恩',
+          '--search-mode', 'mixedRecall',
+          '--rerank',
+          '--tag-filter', '{"open":true,"conditions":[{"field":"tag","tag":"default_tag","tagType":"array","op":"$in","value":["杨婧"]}]}',
+        ],
+        env,
+      );
+      expect(ks.exitCode).toBe(0);
+      expect(lastSearchBody.searchMode).toBe('mixedRecall');
+      expect(lastSearchBody.usingReRank).toBe(true);
+      expect(lastSearchBody.collectionFilterMatch.open).toBe(true);
+      expect(ks.json.warning).toContain('$contains');
+      expect(ks.json.hits[0].scores.rrf).toBe(0.91);
+      expect(ks.json.hits[0].sourceName).toBe('群聊.md');
+
+      // 4. A70: 同实例账号 accB 缺 apikey → env key show 给出 accA 复用提示 → env key reuse 一键复用
+      process.env.FASTGPT_HOME = tmpRoot;
+      expect(findSiblingApiKeyAccounts(accB, 'accB')[0]?.account).toBe('accA');
+      const kShow = await runCliLocal(['--account', 'accB', 'env', 'key', 'show'], env);
+      expect(kShow.exitCode).toBe(0);
+      expect(kShow.json.hasKey).toBe(false);
+      expect(kShow.json.sameBaseKeyAccounts[0].account).toBe('accA');
+      expect(kShow.json.next).toBe('fastgpt env key reuse accA');
+
+      const kReuse = await runCliLocal(['--account', 'accB', 'env', 'key', 'reuse'], env);
+      expect(kReuse.exitCode).toBe(0);
+      expect(kReuse.json.reusedFrom).toBe('accA');
+      expect(fs.readFileSync(path.join(accB, 'apikey'), 'utf8').trim()).toBe('fastgpt-sibling-secret-key-1234');
+    } finally {
+      delete process.env.FASTGPT_HOME;
+      server.stop(true);
+      fs.rmSync(tmpRoot, { recursive: true, force: true });
+    }
+  });
 });

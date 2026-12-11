@@ -149,12 +149,16 @@ export async function listAllAppsWithPaths(
     const rows: Row[] = [];
     const pageSize = 100;
     for (let offset = 0; offset < 2000; offset += pageSize) {
-      const raw = await client.post<Row[] | { list?: Row[]; total?: number }>('/api/core/app/listV2', {
-        parentId,
-        type: queryTypes,
-        pageSize,
-        offset,
-      });
+      const raw = await client.post<Row[] | { list?: Row[]; total?: number }>(
+        '/api/core/app/listV2',
+        {
+          parentId,
+          type: queryTypes,
+          pageSize,
+          offset,
+        },
+        { retries: 2 },
+      );
       const batch = Array.isArray(raw) ? raw : raw?.list ?? [];
       rows.push(...batch);
       if (batch.length < pageSize) break;

@@ -65,28 +65,49 @@ export function registerIamDomain(): void {
   defineCommand({
     name: 'iam access',
     domain: 'iam',
-    summary: '查/设资源协作者与文档级权限开关（权限值：1管理+2写+4读；读写=6 只读=4 全权=7）',
+    summary: '查/设/复制资源协作者与文档级权限开关（兼容前置 ls，支持 --copy-from 一键同步协作者）',
     positionals: [
-      { name: 'resource', required: true, desc: '资源类型：kb | doc | app' },
-      { name: 'id', required: true, desc: '资源 ID' },
+      { name: 'resource', required: true, desc: '资源类型（kb | doc | app），或可选前置动词 ls' },
+      { name: 'id', required: true, desc: '资源 ID（若第 1 参传了 ls，此处为资源类型 kb | doc | app）' },
+      { name: 'id2', required: false, desc: '当第 1 参传了 ls 时，此处为资源 ID' },
     ],
     flags: z.object({
       set: z.array(z.string()).optional().describe('设置协作者 tmbId:权限值（可重复传多次）'),
       del: z.array(z.string()).optional().describe('移除协作者 tmbId（可重复传多次）'),
+      'copy-from': z.string().optional().describe('A63：从同类型源资源 ID 一键复制合并协作者列表'),
+      'dry-run': z.boolean().default(false).describe('仅预览变更后的协作者列表，不写库'),
       'doc-perm': z.enum(['on', 'off']).optional().describe('仅 kb：开/关文档级权限'),
       self: z.boolean().default(false).describe('仅 kb：查当前用户自身权限'),
     }),
     examples: [
+      'fastgpt iam access app 67...',
+      'fastgpt iam access ls app 67...',
+      'fastgpt iam access app <targetId> --copy-from <sourceId>',
       'fastgpt iam access kb 67... --set tmb1:6 --set tmb2:4',
-      'fastgpt iam access kb 67... --doc-perm on',
     ],
     async run({ args, flags, global }) {
-      const resType = String(args.resource) as keyof typeof RESOURCE_MAP;
+      // A63：兼容可选前置动词 ls/list（iam access ls app <id> 等价于 iam access app <id>）
+      const rawFirst = String(args.resource);
+      let resStr: string;
+      let id: string;
+      if (rawFirst === 'ls' || rawFirst === 'list') {
+        resStr = String(args.id ?? '');
+        id = String(args.id2 ?? '').trim();
+        if (!id) {
+          throw cliError('missing_argument', {
+            message: '用法：fastgpt iam access ls <kb|doc|app> <id>',
+          });
+        }
+      } else {
+        resStr = rawFirst;
+        id = String(args.id);
+      }
+
+      const resType = resStr as keyof typeof RESOURCE_MAP;
       const spec = RESOURCE_MAP[resType];
       if (!spec) {
-        throw cliError('bad_usage', { message: `未知资源类型 "${resType}"，可选：kb | doc | app` });
+        throw cliError('bad_usage', { message: `未知资源类型 "${resStr}"，可选：kb | doc | app` });
       }
-      const id = String(args.id);
       const acc = resolveAccount(global.account);
       const client = new FastGPTClient(acc.home);
 
@@ -111,17 +132,58 @@ export function registerIamDomain(): void {
           )
         )?.clbs ?? [];
 
-      if ((flags.set?.length ?? 0) === 0 && (flags.del?.length ?? 0) === 0) {
-        return { ok: true, resource: resType, id, collaborators: current };
+      const copyFromId = flags['copy-from']?.trim();
+      const extraSets = [...(flags.set ?? [])];
+      let copiedFromCount: number | undefined;
+      if (copyFromId) {
+        const srcClbs =
+          (
+            await client.get<{ clbs?: Array<{ tmbId?: string; permission?: number | { permission?: number } }> }>(
+              `${spec.listPath}?${spec.idKey}=${encodeURIComponent(copyFromId)}`,
+            )
+          )?.clbs ?? [];
+        const fromPairs: string[] = [];
+        for (const item of srcClbs) {
+          const permVal = extractPermissionValue(item.permission);
+          if (item.tmbId && permVal !== null && permVal > 0) {
+            fromPairs.push(`${item.tmbId}:${permVal}`);
+          }
+        }
+        copiedFromCount = fromPairs.length;
+        // 源协作者放在显式 --set 之前，这样用户还可同时用 --set/--del 微调
+        extraSets.unshift(...fromPairs);
       }
 
-      const merged = mergeCollaborators(current, flags.set ?? [], flags.del ?? []);
+      if (!copyFromId && (flags.set?.length ?? 0) === 0 && (flags.del?.length ?? 0) === 0) {
+        return { ok: true, resource: resType, id, count: current.length, collaborators: current };
+      }
+
+      const merged = mergeCollaborators(current, extraSets, flags.del ?? []);
+      if (flags['dry-run']) {
+        return {
+          ok: true,
+          dryRun: true,
+          resource: resType,
+          id,
+          ...(copyFromId ? { copyFrom: copyFromId, copiedFromCount } : {}),
+          updatedCount: merged.length,
+          collaborators: merged,
+        };
+      }
+
       // 服务端契约字段为 collaborators（不是 members）
       await client.post(spec.updatePath, {
         [spec.idKey]: id,
         collaborators: merged,
       });
-      return { ok: true, resource: resType, id, updatedCount: merged.length, collaborators: merged };
+      return {
+        ok: true,
+        resource: resType,
+        id,
+        ...(copyFromId ? { copyFrom: copyFromId, copiedFromCount } : {}),
+        updatedCount: merged.length,
+        collaborators: merged,
+      };
     },
   });
 

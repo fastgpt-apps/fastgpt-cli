@@ -9,17 +9,17 @@
 - `fastgpt describe <cmd>` — 命令/主管道参数 Schema 与 Stage 清单
 - `fastgpt schema [nodeType]` — 36 节点字段、引用与示例
 
-## 2. 两大主管道、工具与目录管理（支持 `--until`/`--skip`/`--only`）
+## 2. 主管道、工具、分享与目录（支持 `--until`/`--skip`/`--only`）
 
-1. **工作流交付**：`fastgpt wf ship <file|-> [--app <id>|--shadow] [--type plugin] [--parent <路径|id>]`
-   - `wf lint` → `wf check` → `wf push`（水合 `toolSet`/`tool`，`globalVariable` 自动合入 `chatConfig.variables`）→ `wf diff` → `wf test` → `wf ui`
-   - **三类工具**：`wf tool ls|inspect|create-mcp|create-http|test`（`plugin` 挂 `toolCall` 用 `["n_tc","n_tool","selectedTools"]`；单测 `--params '{...}'`）
-   - **目录与版本**：`wf mkdir <名> [--type toolFolder] [--parent <路径>]` / `wf mv <id|--ids a,b> --to <路径|id|/>` / `wf schedule` / `wf ver`
-2. **知识库入库与目录**：`fastgpt kb ingest <kbId> <file|dir|url...>`（`plan`→`upload`→`tag`→`wait`）；`kb mkdir` / `kb mv --to <路径|id|/>` / `kb create --parent <路径>`
+1. **工作流交付**：`fastgpt wf ship <file|-> [--app <id>|--new|--shadow] [--parent <路径>]`
+   - `wf lint` → `wf check [--probe-model]` → `wf push [--verify-draft]` → `wf diff` → `wf test` → `wf ui`
+   - **三类工具**：`wf tool ls|inspect|create-mcp|create-http|test`（`toolCall` 挂载用 `["n_tc","n_tool","selectedTools"]`）
+   - **分享/引导/目录**：`wf share ls|create|update|rm` / `wf guide ls|add|sync|clear` / `wf mkdir|mv` / `wf schedule` / `wf ver`
+2. **知识库**：`fastgpt kb ingest <kbId> <file|dir|url...>`（`plan`→`upload`→`tag`→`wait`）；`kb mkdir|mv` / `kb search --search-mode mixedRecall --tag-filter`
+3. **模型与权限**：`env model ls|id [--probe] [--video]` / `env key reuse [acc]` / `iam access [ls] <kb|doc|app> <id> [--copy-from <id>]`
 
-## 3. 运行、静默双诊与省 Token
+## 3. 运行、免登实测与省 Token
 
-- 单次运行：`fastgpt run <appId> -q "…" [--vars '{"a":1}'] [--file-local ./a.md] [--trace]`
-  - 无返回或报错自动并发静默跑 `log-check` + `ui-check`（`--no-log-check` / `--no-ui-check` 可关）
-- 批量与日志：`run batch --ids-file ids.txt --parallel 5 --out r.jsonl [--resume]` / `run logs --trace` / `run trace`
-- 省 Token：`--compact` 与 `--fields a,b`；遇 `error.dead_end: true` 立即停手汇报 `error.hint`
+- 已登录运行：`fastgpt run <appId> -q "…" [--vars '{}'] [--file-local ./a.md] [--auto-key] [--trace]`（失败自动并发 `log-check`+`ui-check`）
+- 无登录分享测试：`fastgpt run --share <shareId> [--auth-token <tok>] [--vars '{}'] -q "…"`（无 Cookie 实测 `outLink/init` + `v2/chat`）
+- 批量与省 Token：`run batch --ids-file ids.txt --parallel 5 --out r.jsonl [--resume]`；`--compact` / `--fields a,b`；遇 `dead_end: true` 停手汇报

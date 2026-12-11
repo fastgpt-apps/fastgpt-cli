@@ -8,11 +8,12 @@ import { z } from 'zod';
 import { defineCommand } from '../core/command.ts';
 import { cliError } from '../core/errors.ts';
 import { emitProgress } from '../core/output.ts';
-import { resolveAccount } from '../infra/account.ts';
+import { ensureAccountHome, resolveAccount } from '../infra/account.ts';
 import { appendJsonl, loadBatchTasks, loadCompletedIds, runConcurrentBatch } from '../infra/batch.ts';
 import { FastGPTClient } from '../infra/client.ts';
+import { executeShareChatOnce } from '../infra/share.ts';
 import { silentUiCheckOnFailure, type UiOffender } from '../infra/ui-check.ts';
-import { resolveApiKey } from './env.ts';
+import { findSiblingApiKeyAccounts, resolveApiKey } from './env.ts';
 
 const UNRESOLVED_VAR_RE = /\{\{\$?[^}]+\$?\}\}/g;
 const TRANSIENT_CONN_RE = /ECONNRESET|ECONNREFUSED|EPIPE|UND_ERR_SOCKET|socket|fetch failed|connection was closed/i;
@@ -340,16 +341,37 @@ export async function executeAppOnce(opts: {
   autoLogCheck?: boolean;
   /** @deprecated 兼容别名，同 autoLogCheck */
   autoTraceDiagnose?: boolean;
+  /** 缺 OpenAPI Key 且当前账号已有登录 Cookie 时自动创建并落盘（A70） */
+  autoKey?: boolean;
   /** 可选注入画布检查器（便于单元测试） */
   uiChecker?: typeof silentUiCheckOnFailure;
   /** 可选注入日志检查器（便于单元测试） */
   logChecker?: typeof silentLogCheckOnFailure;
 }): Promise<RunOnceResult> {
-  const keyInfo = resolveApiKey(opts.accountHome, opts.accountName, opts.key);
+  let keyInfo = resolveApiKey(opts.accountHome, opts.accountName, opts.key);
+  if (!keyInfo.key && opts.autoKey && opts.client.cookieHeader) {
+    const created = await opts.client.post<string | { apiKey?: string }>('/api/support/openapi/create', {
+      name: `cli-auto-${opts.accountName ?? 'default'}`,
+    });
+    const newKey = typeof created === 'string' ? created : created?.apiKey;
+    if (newKey) {
+      ensureAccountHome(opts.accountHome);
+      const keyPath = path.join(opts.accountHome, 'apikey');
+      fs.writeFileSync(keyPath, newKey + '\n', { mode: 0o600 });
+      keyInfo = { key: newKey, source: 'account', path: keyPath };
+    }
+  }
   if (!keyInfo.key) {
+    const siblings = findSiblingApiKeyAccounts(opts.accountHome, opts.accountName);
+    const accLabel = opts.accountName ?? 'default';
     throw cliError('apikey_missing', {
-      message: `当前账号（${opts.accountName ?? 'default'}）未配置 OpenAPI Key`,
-      nextCommand: 'fastgpt env key create --name cli',
+      message: `当前账号（${accLabel}）未配置 OpenAPI Key`,
+      hint:
+        siblings.length > 0
+          ? `同实例账号「${siblings[0]!.account}」已有 OpenAPI Key，可运行 fastgpt env key reuse ${siblings[0]!.account} 一键复用，或加 --auto-key 自动为当前账号创建`
+          : '先运行 fastgpt env key create --name cli 创建 Key，或加 --auto-key 自动初始化',
+      nextCommand: siblings.length > 0 ? `fastgpt env key reuse ${siblings[0]!.account}` : 'fastgpt env key create --name cli',
+      ...(siblings.length > 0 ? { details: { sameBaseKeyAccounts: siblings.map((s) => s.account) } } : {}),
     });
   }
 
@@ -649,14 +671,19 @@ export function registerRunDomain(): void {
   defineCommand({
     name: 'run',
     domain: 'run',
-    summary: '调用 OpenAPI 运行一次应用对话/工作流（支持 --file-local 本地文件直传、变量与 --trace）',
-    positionals: [{ name: 'appId', required: true, desc: '目标应用 appId' }],
+    summary: '运行应用对话/工作流（支持已登录 appId 与 --share 无登录态免登录分享页端到端测试）',
+    offline: true,
+    positionals: [{ name: 'appId', required: false, desc: '目标应用 appId（传 --share 时可省略）' }],
     flags: z.object({
+      share: z.string().optional().describe('A58：免登录分享链接 shareId（不携带管理员 Cookie，真实走 outLink/init + v2/chat/completions）'),
+      'auth-token': z.string().optional().describe('A58：配合 --share 透传给 hookUrl 的身份凭证（作为 outLinkUid）'),
+      'init-only': z.boolean().default(false).describe('A58：配合 --share 仅验证 outLink/init 鉴权与 welcomeText，不发送对话'),
       question: z.string().default('你好').describe('提问内容（短参 -q）'),
       vars: z.string().optional().describe('JSON 格式全局变量'),
       file: z.array(z.string()).optional().describe('公网文件/图片 URL（也可传本地路径，自动直传）'),
       'file-local': z.array(z.string()).optional().describe('本地文件路径（直传 FastGPT 会话存储，无需公网隧道）'),
       key: z.string().optional().describe('显式指定 OpenAPI Key'),
+      'auto-key': z.boolean().default(false).describe('A70：当前账号缺 OpenAPI Key 且已登录时自动按需创建并保存'),
       chatId: z.string().optional().describe('复用已有会话 ID'),
       trace: z.boolean().default(false).describe('是否返回节点级执行明细'),
       'log-check': z.boolean().default(true).describe('工作流无返回或报错时自动静默查询执行日志并筛选报错节点（可用 --no-log-check 关闭）'),
@@ -666,19 +693,48 @@ export function registerRunDomain(): void {
     shorts: { q: 'question' },
     examples: [
       'fastgpt run 67... -q "请总结这份招标文件" --file-local ./bidding.md',
+      'fastgpt run --share <shareId> --auth-token <token> --vars \'{"devicetype":"AIO"}\' -q "设备坏了"',
       'fastgpt run 67... -q "测试" --trace --timeout 600',
     ],
     async run({ args, flags, global }) {
       const acc = resolveAccount(global.account);
       const client = new FastGPTClient(acc.home);
+      const base = client.requireBase();
       const variables = parseJsonVars(flags.vars);
+
+      // A58：无登录态免登录分享页端到端测试模式（严格不携带管理端 Cookie）
+      if (flags.share) {
+        return executeShareChatOnce({
+          base,
+          shareId: flags.share,
+          authToken: flags['auth-token'],
+          question: flags.question,
+          variables,
+          chatId: flags.chatId,
+          initOnly: flags['init-only'],
+          timeoutSec: flags.timeout,
+        });
+      }
+
+      const appId = String(args.appId ?? '').trim();
+      if (!appId) {
+        throw cliError('missing_argument', {
+          message: '请传入目标应用 appId，或使用 --share <shareId> 测免登录分享页',
+          hint: '示例：fastgpt run <appId> -q "你好" 或 fastgpt run --share <shareId> -q "你好"',
+        });
+      }
+      if (!client.cookieHeader && !flags.key && !resolveApiKey(acc.home, acc.name).key) {
+        throw cliError('not_logged_in');
+      }
+
       return executeAppOnce({
         client,
         accountHome: acc.home,
         accountName: acc.name,
-        appId: String(args.appId),
+        appId,
         question: flags.question,
         key: flags.key,
+        autoKey: flags['auto-key'],
         chatId: flags.chatId,
         variables,
         files: flags.file,

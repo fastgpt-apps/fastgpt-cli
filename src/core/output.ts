@@ -46,11 +46,28 @@ export function projectFields(data: unknown, fields?: string[]): unknown {
   return data;
 }
 
-/** 输出 JSON 到 stdout */
+let pendingStdout: Promise<void> = Promise.resolve();
+
+/** 等待所有异步写入 stdout 的数据彻底排空（防止 macOS 64KB 管道被 process.exit 提前截断，A64） */
+export async function flushStdout(): Promise<void> {
+  await pendingStdout;
+}
+
+/** 输出 JSON 到 stdout（记录排空 Promise，保证大 JSON 通过管道传输不截断） */
 export function emitJson(data: unknown, opts: OutputOptions = {}): void {
   const projected = projectFields(data, opts.fields);
   const text = opts.compact ? JSON.stringify(projected) : JSON.stringify(projected, null, 2);
-  process.stdout.write(text + '\n');
+  const payload = text + '\n';
+  pendingStdout = pendingStdout.then(
+    () =>
+      new Promise<void>((resolve) => {
+        try {
+          process.stdout.write(payload, () => resolve());
+        } catch {
+          resolve();
+        }
+      }),
+  );
 }
 
 /** 输出阶段进度到 stderr（不污染 stdout JSON） */

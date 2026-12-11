@@ -60,11 +60,11 @@ fastgpt schema chat
 | 域 | 核心命令 | 能力 |
 |---|---|---|
 | **元自省** | `status` / `help` / `describe` / `schema` | 环境体检、域路由、精确参数 Schema、36 节点契约 |
-| **`env`** | `env init` / `login` / `logout` / `account` / `key` / `model` / `dsl` | 多实例账号隔离、OpenAPI Key 管理、24 位 `modelId` 缓存、实例 DSL 版本快照 |
-| **`wf`** | `wf ship`（`lint → check → push → diff → test → ui`） / `wf tool` / `wf mkdir` / `wf mv` / `wf schedule` / `wf ver` / `wf ls` / `wf get` / `wf rm` | 工作流静态校验、三类工具（工作流/MCP/HTTP）创建挂载与统一单测、文件夹归类与移动（前置类型防呆）、草稿/正式双步发布、定时触发配置、版本对比与回滚 |
-| **`kb`** | `kb ingest`（`plan → upload → tag → wait`） / `kb ls` / `kb mkdir` / `kb mv` / `kb get` / `kb create` / `kb update` / `kb doc` / `kb search` / `kb rm` | 文件/目录/图片/表格/URL/文本自动路由入库、按路径管理知识库文件夹与批量移动、维度名自动解析 `tagId` 打标、训练轮询与召回验证 |
-| **`run`** | `run` / `run upload` / `run batch` / `run logs` / `run trace` | OpenAPI 对话、本地文件免隧道直传、单进程并发批量执行与 JSONL 断点续跑、日志失败分级与节点/子链路轨迹 |
-| **`iam`** | `iam access` / `iam member` | 应用/知识库协作者权限读写（1 管理 + 2 写 + 4 读）与团队成员管理 |
+| **`env`** | `env init` / `login` / `logout` / `account` / `key` / `model` / `dsl` | 多实例账号隔离、OpenAPI Key 创建与同实例复用（`env key reuse`）、24 位 `modelId` 与多模态能力目录（含 `--probe` 通道探活）、DSL 版本快照 |
+| **`wf`** | `wf ship`（`lint → check → push → diff → test → ui`） / `wf tool` / `wf share` / `wf guide` / `wf mkdir` / `wf mv` / `wf schedule` / `wf ver` / `wf ls` / `wf get` / `wf rm` | 工作流静态校验与草稿防覆盖、三类工具创建挂载与单测、免登录分享链接（`wf share`）、输入引导词库同步（`wf guide`）、文件夹归档与移动、定时与版本管理 |
+| **`kb`** | `kb ingest`（`plan → upload → tag → wait`） / `kb ls` / `kb mkdir` / `kb mv` / `kb get` / `kb create` / `kb update` / `kb doc` / `kb search` / `kb rm` | 文件/目录/图片/表格/URL/文本自动路由入库、按路径管理文件夹与批量移动、标签维度 CRUD 与批量打标、混合召回与标签过滤检索测试（`--search-mode` / `--tag-filter`） |
+| **`run`** | `run`（含 `--share` 免登录模式） / `run upload` / `run batch` / `run logs` / `run trace` | OpenAPI 对话、无 Cookie 免登录分享页端到端实测、本地文件免隧道直传、单进程并发批量与断点续跑、日志失败分级与节点轨迹 |
+| **`iam`** | `iam access`（含 `ls` 兼容与 `--copy-from`） / `iam member` | 应用/知识库/文档协作者权限读写与一键复制继承、团队成员管理 |
 
 ---
 

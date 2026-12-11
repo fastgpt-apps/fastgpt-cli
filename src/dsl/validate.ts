@@ -8,7 +8,7 @@
  * - 升级 diffWorkflow 为 5 分类（added / removed / injected / stripped / changed）+ 无害元字段白名单 + data_loss 判定
  */
 import type { DslSnapshot } from '../infra/dsl-store.ts';
-import { NODE_INPUT_CONTRACTS, type FlowEdge, type FlowNode } from './nodes.ts';
+import { NODE_INPUT_CONTRACTS, type FlowEdge, type FlowNode, type FlowNodeIO } from './nodes.ts';
 
 export interface ScheduledTriggerConfig {
   cronString: string;
@@ -662,7 +662,83 @@ export function validateWorkflow(
         }
       }
 
-      // 4. canEdit 动态输入填常量检测（前端只渲染引用选择器 → 常量会变空占位报红）
+      // 4. canEdit 动态输入填常量检测 + A65 code 节点自定义入参缺 canEdit/label 静默丢参修复 + A59 code 源码 {{var}} 预替换陷阱
+      const CODE_BUILTIN_INPUT_KEYS = new Set(['system_addInputParam', 'codeType', 'code', 'system_error_text']);
+      if (n.flowNodeType === 'code' && !CODE_BUILTIN_INPUT_KEYS.has(inp.key)) {
+        if (inp.canEdit !== true) {
+          const prevVal = inp.canEdit;
+          inp.canEdit = true;
+          autoFixed.push({
+            where: `${n.nodeId}.${inp.key}.canEdit`,
+            from: prevVal,
+            to: true,
+            reason: 'FastGPT 沙箱仅将 canEdit=true 的自定义入参注入 main({...})，缺省或 false 会在运行期静默丢参变为 undefined (A65)',
+          });
+          issues.push({
+            code: 'code_custom_input_missing_can_edit',
+            severity: 'warning',
+            where: `${n.nodeId}.${inp.key}`,
+            message: `code 节点自定义入参 "${inp.key}" 原值 canEdit=${String(prevVal)}，运行时会被沙箱静默丢弃（已自动补齐 canEdit: true）`,
+            fix: '通过 fastgpt wf lint --fix 保存修正后的文件，或直接使用 fastgpt wf push 推送',
+          });
+        }
+        if (typeof inp.label !== 'string' || !inp.label.trim()) {
+          const prevLabel = inp.label;
+          inp.label = inp.key;
+          autoFixed.push({
+            where: `${n.nodeId}.${inp.key}.label`,
+            from: prevLabel,
+            to: inp.key,
+            reason: 'code 节点自定义入参 label 为空会导致画布展示异常或入参识别失败，已自动补齐为 key (A65)',
+          });
+          issues.push({
+            code: 'code_custom_input_empty_label',
+            severity: 'warning',
+            where: `${n.nodeId}.${inp.key}`,
+            message: `code 节点自定义入参 "${inp.key}" 的 label 为空（已自动补齐为 "${inp.key}"）`,
+            fix: `为 ${n.nodeId}.${inp.key} 设置非空 label`,
+          });
+        }
+      }
+
+      if (n.flowNodeType === 'code' && inp.key === 'code' && typeof inp.value === 'string' && inp.value.includes('{{')) {
+        const declaredVarKeys = new Set(
+          (Array.isArray(opts.chatConfig?.variables)
+            ? (opts.chatConfig!.variables as Array<Record<string, unknown>>)
+            : []
+          )
+            .map((v) => String(v?.key ?? '').trim())
+            .filter(Boolean),
+        );
+        const rawCode = inp.value;
+        const foundTraps = new Set<string>();
+        // 匹配 {{varKey}}（排除 {{$nodeId.key$}} 节点引用语法）
+        const tplRe = /\{\{([A-Za-z0-9_\u4e00-\u9fa5-]+)\}\}/g;
+        let m: RegExpExecArray | null;
+        while ((m = tplRe.exec(rawCode)) !== null) {
+          const varName = m[1]!;
+          const beforeCh = rawCode[m.index - 1] ?? '';
+          const afterCh = rawCode[m.index + m[0].length] ?? '';
+          const inQuotes =
+            (beforeCh === "'" && afterCh === "'") ||
+            (beforeCh === '"' && afterCh === '"') ||
+            (beforeCh === '`' && afterCh === '`');
+          if (declaredVarKeys.has(varName) || inQuotes) {
+            foundTraps.add(varName);
+          }
+        }
+        if (foundTraps.size > 0) {
+          const listStr = [...foundTraps].map((k) => `{{${k}}}`).join(', ');
+          issues.push({
+            code: 'code_template_var_trap',
+            severity: 'warning',
+            where: `${n.nodeId}.code`,
+            message: `code 节点源码中出现 ${listStr}：FastGPT 会在沙箱执行前对整段 JS 代码直接做全局变量预替换，若写在引号内做等值判断（如 x === '{{var}}'）会导致逻辑反转并清空合法入参 (A59)`,
+            fix: '判断未替换占位符请改用正则 /^\\{\\{[\\s\\S]*\\}\\}$/.test(x)，读取全局变量请通过 code 自定义入参引用 VARIABLE_NODE_ID',
+          });
+        }
+      }
+
       if (
         inp.canEdit === true &&
         inp.selectedType !== 'agentGenerated' &&
@@ -679,7 +755,7 @@ export function validateWorkflow(
         });
       }
 
-      // 5. datasetSearch 标签过滤基本契约检查
+      // 5. datasetSearch 标签过滤基本契约检查（含 A66 array 标签误用 $in 告警）
       if (inp.key === 'collectionFilterMatch' && inp.value && typeof inp.value === 'object' && !Array.isArray(inp.value)) {
         const f = inp.value as Record<string, unknown>;
         if ('tags' in f && !('conditions' in f)) {
@@ -688,7 +764,7 @@ export function validateWorkflow(
             severity: 'error',
             where: `${n.nodeId}.collectionFilterMatch`,
             message: '检测到旧版 legacy 标签过滤形状（{tags:{}}），商业版 v4.17+ 需使用 structured conditions 结构',
-            fix: '改用 { open: true, conditions: [...] } 并检查 op 带 $ 前缀（如 $in / $contains）',
+            fix: '改用 { open: true, conditions: [...] } 并检查 op 带 $ 前缀（如 $contains / $in）',
           });
         }
         const conds = Array.isArray(f.conditions) ? (f.conditions as Array<Record<string, unknown>>) : [];
@@ -708,6 +784,14 @@ export function validateWorkflow(
               where: `${n.nodeId}.collectionFilterMatch`,
               message: `标签过滤操作符 "${c.op}" 缺少 $ 前缀（应为 "$${c.op}"），服务端不报错但会静默失效`,
               fix: `将 op 改为 "$${c.op}"`,
+            });
+          } else if (c.tagType === 'array' && c.op === '$in') {
+            issues.push({
+              code: 'tag_filter_array_in_trap',
+              severity: 'warning',
+              where: `${n.nodeId}.collectionFilterMatch`,
+              message: `array 类型标签 "${String(c.tag ?? '')}" 使用 op="$in" 在多值/多人共享文档上会导致漏召回（仅单值文档可命中）(A66)`,
+              fix: '多值数组包含匹配请将 op 改为 "$contains"',
             });
           }
         }
@@ -968,6 +1052,38 @@ export function validateWorkflow(
     }
   }
 
+  // 10. A60：检查 chatConfig.welcomeText / welcomeConfig.welcomeText 静态开场白中的 {{变量}} 占位符裸露风险
+  const welcomeCandidates: Array<[string, unknown]> = [
+    ['chatConfig.welcomeText', opts.chatConfig?.welcomeText],
+    [
+      'chatConfig.welcomeConfig.welcomeText',
+      (opts.chatConfig?.welcomeConfig as Record<string, unknown> | undefined)?.welcomeText,
+    ],
+  ];
+  for (const [where, val] of welcomeCandidates) {
+    if (typeof val === 'string' && /\{\{[^}]+\}\}/.test(val)) {
+      issues.push({
+        code: 'welcome_text_uninterpolated_var',
+        severity: 'warning',
+        where,
+        message: 'FastGPT 静态开场白不支持 {{...}} 变量插值，免登录分享页及对话窗口会原样把占位符展示给终端用户 (A60)',
+        fix: '去掉开场白中的 {{...}} 占位符；如需按用户名动态问候，请在工作流对话节点内实现',
+      });
+    }
+  }
+
+  // 11. A67：检查 chatConfig.chatInputGuide.textList（该字段不会被应用发布接口落库，需走独立 inputGuide 接口）
+  const inputGuide = opts.chatConfig?.chatInputGuide as Record<string, unknown> | undefined;
+  if (inputGuide && typeof inputGuide === 'object' && Array.isArray(inputGuide.textList) && inputGuide.textList.length > 0) {
+    issues.push({
+      code: 'input_guide_textlist_ignored',
+      severity: 'warning',
+      where: 'chatConfig.chatInputGuide.textList',
+      message: `chatConfig.chatInputGuide.textList（共 ${inputGuide.textList.length} 条）不会被应用保存/发布接口落库，服务端仅保留 open 与 customUrl (A67)`,
+      fix: '请改用 fastgpt wf guide sync <appId> --file <词库文件> 写入输入引导词汇表',
+    });
+  }
+
   const errors = issues.filter((i) => i.severity === 'error').map((i) => `${i.where}: ${i.message}`);
   const warnings = issues.filter((i) => i.severity === 'warning').map((i) => `${i.where}: ${i.message}`);
 
@@ -1008,8 +1124,56 @@ export function stripUiNoise(nodes: FlowNode[]): Array<Record<string, unknown>> 
 const BENIGN_NODE_FIELDS = new Set([
   'showSourceHandle', 'showTargetHandle', 'forbidDelete', 'unique', 'isTool',
   'templateType', 'showStatus', 'colorSchema', 'intro', 'toolDescription', 'isFolder', 'version',
+  'nodeStyle',
 ]);
 const BENIGN_INPUT_FIELDS = new Set(['id', 'maxLen', 'min', 'max', 'placeholder', 'description']);
+
+function isHiddenNodeInput(inp?: FlowNodeIO): boolean {
+  if (!inp) return false;
+  if (inp.selectedType === 'hidden') return true;
+  if (Array.isArray(inp.renderTypeList) && inp.renderTypeList.length === 1 && inp.renderTypeList[0] === 'hidden') {
+    return true;
+  }
+  return false;
+}
+
+/** A62：规范化 datasets 输入值，仅保留语义关键的 datasetId（忽略服务端补充/重排的 avatar/name/vectorModel 等展示字段） */
+function normalizeDatasetsInputValue(val: unknown): unknown {
+  if (!Array.isArray(val)) return val;
+  return val.map((item) => {
+    if (typeof item === 'string') return item.split(':')[0]?.trim() || item;
+    if (item && typeof item === 'object') {
+      const rec = item as Record<string, unknown>;
+      const id = rec.datasetId ?? rec.id ?? rec._id;
+      if (typeof id === 'string' && id.trim()) return id.trim();
+    }
+    return item;
+  });
+}
+
+/** A69：规范化 fileSelectConfig，忽略服务端自动补齐的默认 false/undefined 布尔字段差异 */
+function normalizeFileSelectConfig(val: unknown): Record<string, unknown> {
+  if (!val || typeof val !== 'object' || Array.isArray(val)) return {};
+  const rec = val as Record<string, unknown>;
+  const out: Record<string, unknown> = {};
+  const boolKeys = [
+    'canSelectFile',
+    'canSelectImg',
+    'canSelectVideo',
+    'canSelectAudio',
+    'canSelectCustomFileExtension',
+  ] as const;
+  for (const k of boolKeys) {
+    if (rec[k] === true) out[k] = true;
+  }
+  if (Array.isArray(rec.customFileExtensionList) && rec.customFileExtensionList.length > 0) {
+    out.customFileExtensionList = [...rec.customFileExtensionList].sort();
+  }
+  if (typeof rec.maxFiles === 'number' && rec.maxFiles > 0 && Object.keys(out).length > 0) {
+    out.maxFiles = rec.maxFiles;
+  }
+  return out;
+}
 
 export interface WorkflowDiffResult {
   ok: boolean;
@@ -1070,6 +1234,24 @@ export function diffWorkflow(
         if (f in a && !(f in b) && BENIGN_INPUT_FIELDS.has(f)) {
           whitelistedCount++;
         } else if (f === 'value') {
+          // A69：隐藏输入的 null 与 undefined 视为语义等价（防止 auto_save 补 null 触发假分裂告警）
+          if (
+            (isHiddenNodeInput(a) || isHiddenNodeInput(b)) &&
+            (a.value === undefined || a.value === null) &&
+            (b.value === undefined || b.value === null)
+          ) {
+            whitelistedCount++;
+            continue;
+          }
+          // A62：datasets 数组按 datasetId 集合做语义比对，忽略服务端补齐/重排的展示元字段
+          if (
+            k === 'datasets' &&
+            JSON.stringify(normalizeDatasetsInputValue(a.value)) ===
+              JSON.stringify(normalizeDatasetsInputValue(b.value))
+          ) {
+            whitelistedCount++;
+            continue;
+          }
           changed.push(`nodes[${id}].inputs[${k}].value`);
         } else if (f in a && !(f in b)) {
           stripped.push(`nodes[${id}].inputs[${k}].${f}`);
@@ -1085,6 +1267,21 @@ export function diffWorkflow(
     for (const k of ['scheduledTriggerConfig', 'variables', 'fileSelectConfig', 'welcomeText'] as const) {
       const hasSub = subCfg[k] !== undefined && subCfg[k] !== null;
       const hasSto = stoCfg[k] !== undefined && stoCfg[k] !== null;
+      if (k === 'fileSelectConfig') {
+        // A69：忽略服务端补齐默认 false 开关与默认 maxFiles 造成的无害差异
+        const normSub = normalizeFileSelectConfig(subCfg[k]);
+        const normSto = normalizeFileSelectConfig(stoCfg[k]);
+        if (JSON.stringify(normSub) === JSON.stringify(normSto)) {
+          if (JSON.stringify(subCfg[k]) !== JSON.stringify(stoCfg[k])) whitelistedCount++;
+          continue;
+        }
+        if (hasSub && !hasSto && Object.keys(normSub).length > 0) {
+          stripped.push(`chatConfig.${k}`);
+        } else {
+          changed.push(`chatConfig.${k}`);
+        }
+        continue;
+      }
       if (hasSub && !hasSto) {
         stripped.push(`chatConfig.${k}`);
       } else if (hasSub && hasSto && JSON.stringify(subCfg[k]) !== JSON.stringify(stoCfg[k])) {

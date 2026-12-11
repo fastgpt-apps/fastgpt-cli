@@ -26,7 +26,7 @@ import {
 import { resolveAccount } from '../infra/account.ts';
 import { FastGPTClient } from '../infra/client.ts';
 import { DslVersionStore } from '../infra/dsl-store.ts';
-import { MODEL_ID_RE, ModelCatalogStore } from '../infra/model-catalog.ts';
+import { MODEL_ID_RE, ModelCatalogStore, probeModelsAvailability } from '../infra/model-catalog.ts';
 import { runUiCanvasCheck } from '../infra/ui-check.ts';
 import {
   ALL_APP_LIST_TYPES,
@@ -39,6 +39,14 @@ import {
   resolveAppFolderTarget,
   type ResolvedFolder,
 } from '../infra/folders.ts';
+import {
+  buildShareUrl,
+  listAppShares,
+  normalizeHookUrl,
+  parseOptionalBool,
+  resolveShareRecord,
+  warnIfHookBlocksAnonymous,
+} from '../infra/share.ts';
 import {
   extractToolSetMeta,
   fetchToolPreviewNode,
@@ -241,24 +249,33 @@ export function registerWfDomain(): void {
   const wfCheck = defineCommand({
     name: 'wf check',
     domain: 'wf',
-    summary: 'Stage 2 [只读触网]：校验本实例真实 modelId 存在性与 pluginModule 工具工作流契约（绝不写库）',
+    summary: 'Stage 2 [只读触网]：校验本实例真实 modelId（含 questionGuide / 可选 --probe-model 实测通道）与工具契约',
     positionals: [{ name: 'file', required: true, desc: '工作流 JSON 文件路径（传 - 读 stdin）' }],
     flags: z.object({
       'refresh-model': z.boolean().default(false).describe('忽略缓存实时重扫团队 modelId'),
+      'probe-model': z.boolean().default(false).describe('A68：对工作流引用的 LLM 模型实时免落库探活，拦截 401/下线模型'),
       'no-model-check': z.boolean().default(false).describe('跳过 modelId 存在性校验'),
       'no-tool-check': z.boolean().default(false).describe('跳过 pluginModule 挂载工具工作流的在线入参契约校验'),
     }),
-    examples: ['fastgpt wf check wf.json'],
+    examples: ['fastgpt wf check wf.json', 'fastgpt wf check wf.json --probe-model'],
     async run({ args, flags, global, pipelineState }) {
       const acc = resolveAccount(global.account);
       const client = new FastGPTClient(acc.home);
       const loaded = (pipelineState?.loaded as LoadedWf | undefined) ?? loadWorkflowFile(String(args.file));
       const missingModels: string[] = [];
+      let probedModels: Array<Record<string, unknown>> | undefined;
 
       if (!flags['no-model-check']) {
         const catalog = new ModelCatalogStore(acc.home);
         const scanned = await catalog.scanFromTeam(client, { refresh: flags['refresh-model'] });
-        const validIds = new Set(scanned.models.map((m) => m.modelId));
+        const validMap = new Map(scanned.models.map((m) => [m.modelId, m]));
+        const referencedModelIds = new Map<string, string[]>();
+        const recordRef = (mid: string, where: string) => {
+          const arr = referencedModelIds.get(mid) ?? [];
+          arr.push(where);
+          referencedModelIds.set(mid, arr);
+        };
+
         for (const n of loaded.nodes) {
           const hasModelId = (n.inputs ?? []).some((i) => i.key === 'modelId' && i.value);
           for (const inp of n.inputs ?? []) {
@@ -270,12 +287,24 @@ export function registerWfDomain(): void {
               });
             }
             if (inp.key === 'modelId' && typeof inp.value === 'string' && inp.value) {
-              if (!MODEL_ID_RE.test(inp.value) || (validIds.size > 0 && !validIds.has(inp.value))) {
+              recordRef(inp.value, n.nodeId);
+              if (!MODEL_ID_RE.test(inp.value) || (validMap.size > 0 && !validMap.has(inp.value))) {
                 missingModels.push(`${n.nodeId}: ${inp.value}`);
               }
             }
           }
         }
+
+        // A68：同时纳管 chatConfig.questionGuide.modelId
+        const qg = loaded.chatConfig?.questionGuide as { open?: boolean; modelId?: unknown } | undefined;
+        if (qg && typeof qg === 'object' && typeof qg.modelId === 'string' && qg.modelId.trim()) {
+          const qgMid = qg.modelId.trim();
+          recordRef(qgMid, 'chatConfig.questionGuide');
+          if (!MODEL_ID_RE.test(qgMid) || (validMap.size > 0 && !validMap.has(qgMid))) {
+            missingModels.push(`chatConfig.questionGuide: ${qgMid}`);
+          }
+        }
+
         if (missingModels.length > 0) {
           throw cliError('workflow_validate_failed', {
             message: `发现 ${missingModels.length} 个无效或本实例不存在的 modelId`,
@@ -283,6 +312,28 @@ export function registerWfDomain(): void {
             nextCommand: 'fastgpt env model id --refresh',
             details: { missingModels, availableCount: scanned.models.length, availableModels: scanned.models.slice(0, 10) },
           });
+        }
+
+        // A68：可选 --probe-model 真实通道探活，拦截 401 / 上游下线模型
+        if (flags['probe-model'] && referencedModelIds.size > 0) {
+          const toProbe = [...referencedModelIds.keys()].map((mid) => {
+            const meta = validMap.get(mid);
+            return { modelId: mid, name: meta?.name, type: meta?.type };
+          });
+          const probes = await probeModelsAvailability(client, toProbe);
+          probedModels = probes.map((p) => ({
+            ...p,
+            usedBy: referencedModelIds.get(p.modelId) ?? [],
+          }));
+          const failed = probes.filter((p) => p.status === 'failed');
+          if (failed.length > 0) {
+            throw cliError('workflow_validate_failed', {
+              message: `模型通道探活失败（${failed.length} 个模型不可用，如 ${failed[0]!.name || failed[0]!.modelId}: ${failed[0]!.error}）`,
+              hint: '运行 fastgpt env model id --probe 查看当前实例真实可用的对话模型，并替换工作流中的失效 modelId',
+              nextCommand: 'fastgpt env model id --probe',
+              details: { failedModels: failed, probedModels },
+            });
+          }
         }
       }
 
@@ -394,7 +445,14 @@ export function registerWfDomain(): void {
         pipelineState.toolPreviews = toolPreviewCache;
       }
 
-      return { ok: true, checkedNodes: loaded.nodes.length, modelsVerified: !flags['no-model-check'], toolsChecked };
+      return {
+        ok: true,
+        checkedNodes: loaded.nodes.length,
+        modelsVerified: !flags['no-model-check'],
+        modelCheckLevel: flags['no-model-check'] ? 'skipped' : flags['probe-model'] ? 'probe' : 'catalog',
+        ...(probedModels ? { probedModels } : {}),
+        toolsChecked,
+      };
     },
   });
 
@@ -821,6 +879,7 @@ export function registerWfDomain(): void {
       file: z.array(z.string()).optional().describe('公网文件/图片 URL（可重复传）'),
       'file-local': z.array(z.string()).optional().describe('本地文件路径（自动直传 FastGPT 存储，无需公网隧道）'),
       key: z.string().optional().describe('显式指定 OpenAPI Key'),
+      'auto-key': z.boolean().default(false).describe('A70：当前账号缺 OpenAPI Key 且已登录时自动按需创建并保存'),
       verbose: z.boolean().default(false).describe('是否展开节点执行明细'),
       timeout: z.number().default(300).describe('请求超时秒数（默认 300s）'),
     }),
@@ -838,6 +897,7 @@ export function registerWfDomain(): void {
         appId,
         question: flags.question,
         key: flags.key,
+        autoKey: flags['auto-key'],
         variables,
         files: flags.file,
         localFiles: flags['file-local'],
@@ -2027,6 +2087,340 @@ export function registerWfDomain(): void {
         message: `未知操作：wf tool ${action}`,
         hint: '可用操作：ls | inspect | create-mcp | create-http | test',
         nextCommand: 'fastgpt describe wf tool',
+      });
+    },
+  });
+
+  // ===== A57：免登录分享链接（outLink）管理：wf share =====
+  defineCommand({
+    name: 'wf share',
+    domain: 'wf',
+    summary: '管理应用免登录分享链接（ls | create | update | rm，自动规范化 hookUrl 与匿名风险告警）',
+    mutating: true,
+    positionals: [
+      { name: 'action', required: true, desc: 'ls | create | update | rm' },
+      { name: 'target', required: true, desc: 'ls/create 时为 appId；update/rm 时为 shareId 或记录 _id' },
+    ],
+    flags: z.object({
+      app: z.string().optional().describe('update/rm 时可选指定 appId 加速定位'),
+      name: z.string().optional().describe('分享链接名称（create 默认"免登录分享"）'),
+      'hook-url': z.string().optional().describe('身份校验回调地址（自动 trim 并去除末尾 /；update 传空串可清空）'),
+      'allow-anonymous': z.string().optional().describe('是否允许免登录匿名访问（true|false，create 默认 true）'),
+      qpm: z.number().optional().describe('每分钟请求上限 QPM（create 默认 100）'),
+      'show-cite': z.string().optional().describe('是否展示知识库引用（true|false，create 默认 true）'),
+      confirm: z.boolean().default(false).describe('rm 删除确认开关'),
+    }),
+    examples: [
+      'fastgpt wf share ls <appId>',
+      'fastgpt wf share create <appId> --name "企微接入" --hook-url https://auth.example.com --allow-anonymous true',
+      'fastgpt wf share update <shareId> --hook-url https://auth.example.com --allow-anonymous true',
+      'fastgpt wf share rm <shareId> --confirm',
+    ],
+    async run({ args, flags, global }) {
+      const acc = resolveAccount(global.account);
+      const client = new FastGPTClient(acc.home);
+      const base = client.requireBase();
+      const action = String(args.action);
+      const target = String(args.target).trim();
+
+      if (action === 'ls' || action === 'list') {
+        const list = await listAppShares(client, target);
+        return {
+          ok: true,
+          appId: target,
+          count: list.length,
+          shares: list.map((s) => ({
+            id: s._id,
+            shareId: s.shareId,
+            name: s.name,
+            url: buildShareUrl(base, s.shareId),
+            allowAnonymous: s.allowAnonymous ?? true,
+            hookUrl: s.limit?.hookUrl ?? '',
+            qpm: s.limit?.QPM ?? 100,
+            showCite: s.showCite ?? true,
+            usagePoints: s.usagePoints ?? 0,
+            ...(s.lastTime ? { lastTime: s.lastTime } : {}),
+          })),
+        };
+      }
+
+      if (action === 'create') {
+        const name = (flags.name || '免登录分享').trim();
+        const allowAnonymous = parseOptionalBool(flags['allow-anonymous']) ?? true;
+        const showCite = parseOptionalBool(flags['show-cite']) ?? true;
+        const hookUrl = flags['hook-url'] !== undefined ? normalizeHookUrl(flags['hook-url']) : '';
+        const qpm = flags.qpm ?? 100;
+        const warning = warnIfHookBlocksAnonymous(hookUrl, allowAnonymous);
+
+        const shareId = await client.post<string>(
+          '/api/support/outLink/create',
+          {
+            appId: target,
+            type: 'share',
+            name,
+            allowAnonymous,
+            showCite,
+            showRunningStatus: true,
+            showFullText: true,
+            canDownloadSource: true,
+            showWholeResponse: true,
+            limit: {
+              QPM: qpm,
+              maxUsagePoints: -1,
+              hookUrl,
+            },
+          },
+          { retries: 0 },
+        );
+
+        return {
+          ok: true,
+          appId: target,
+          shareId,
+          url: buildShareUrl(base, shareId),
+          name,
+          allowAnonymous,
+          hookUrl,
+          qpm,
+          ...(warning ? { warning } : {}),
+          next: `fastgpt run --share ${shareId} -q "你好"`,
+        };
+      }
+
+      if (action === 'update') {
+        const cur = await resolveShareRecord(client, target, flags.app);
+        const nextName = flags.name !== undefined ? flags.name.trim() : cur.name;
+        const nextAllowAnon =
+          flags['allow-anonymous'] !== undefined
+            ? (parseOptionalBool(flags['allow-anonymous']) ?? true)
+            : (cur.allowAnonymous ?? true);
+        const nextShowCite =
+          flags['show-cite'] !== undefined ? (parseOptionalBool(flags['show-cite']) ?? true) : (cur.showCite ?? true);
+        const nextHookUrl =
+          flags['hook-url'] !== undefined ? normalizeHookUrl(flags['hook-url']) : (cur.limit?.hookUrl ?? '');
+        const nextQpm = flags.qpm ?? cur.limit?.QPM ?? 100;
+        const warning = warnIfHookBlocksAnonymous(nextHookUrl, nextAllowAnon);
+
+        await client.put('/api/support/outLink/update', {
+          _id: cur._id,
+          name: nextName,
+          allowAnonymous: nextAllowAnon,
+          showCite: nextShowCite,
+          showRunningStatus: cur.showRunningStatus ?? true,
+          showFullText: cur.showFullText ?? true,
+          canDownloadSource: cur.canDownloadSource ?? true,
+          showWholeResponse: cur.showWholeResponse ?? true,
+          limit: {
+            ...(cur.limit ?? {}),
+            QPM: nextQpm,
+            maxUsagePoints: cur.limit?.maxUsagePoints ?? -1,
+            hookUrl: nextHookUrl,
+          },
+        });
+
+        return {
+          ok: true,
+          id: cur._id,
+          appId: cur.appId,
+          shareId: cur.shareId,
+          url: buildShareUrl(base, cur.shareId),
+          name: nextName,
+          allowAnonymous: nextAllowAnon,
+          hookUrl: nextHookUrl,
+          qpm: nextQpm,
+          ...(warning ? { warning } : {}),
+        };
+      }
+
+      if (action === 'rm' || action === 'delete') {
+        if (!flags.confirm) {
+          return {
+            ok: true,
+            dryRun: true,
+            wouldDeleteShare: target,
+            next: `fastgpt wf share rm ${target}${flags.app ? ` --app ${flags.app}` : ''} --confirm`,
+          };
+        }
+        const cur = await resolveShareRecord(client, target, flags.app);
+        await client.del('/api/support/outLink/delete', { id: cur._id });
+        return { ok: true, deletedId: cur._id, shareId: cur.shareId, appId: cur.appId };
+      }
+
+      throw cliError('bad_usage', {
+        message: `未知操作：wf share ${action}`,
+        hint: '可用操作：ls | create | update | rm',
+        nextCommand: 'fastgpt describe wf share',
+      });
+    },
+  });
+
+  // ===== A67：输入引导词汇表（chatInputGuide）管理：wf guide =====
+  defineCommand({
+    name: 'wf guide',
+    domain: 'wf',
+    summary: '管理应用输入引导词汇表（ls | add | sync | clear，对接独立 inputGuide 接口，支持 --file 幂等同步）',
+    mutating: true,
+    positionals: [
+      { name: 'action', required: true, desc: 'ls | add | sync | clear' },
+      { name: 'appId', required: true, desc: '目标应用 appId' },
+    ],
+    flags: z.object({
+      file: z.string().optional().describe('词库文件路径（纯文本每行一条，或 JSON 字符串/对象数组）'),
+      text: z.array(z.string()).optional().describe('单条词条内容（可重复传多次）'),
+      search: z.string().optional().describe('ls 时按关键词过滤'),
+      confirm: z.boolean().default(false).describe('clear 清空全部词条的确认开关'),
+    }),
+    examples: [
+      'fastgpt wf guide ls <appId>',
+      'fastgpt wf guide add <appId> --text "查询近期报价" --text "排查3号楼施工进展"',
+      'fastgpt wf guide sync <appId> --file ./guide-words.txt',
+      'fastgpt wf guide clear <appId> --confirm',
+    ],
+    async run({ args, flags, global }) {
+      const acc = resolveAccount(global.account);
+      const client = new FastGPTClient(acc.home);
+      const action = String(args.action);
+      const appId = String(args.appId).trim();
+
+      type GuideRow = { _id: string; text: string };
+      const fetchAllGuides = async (searchKey?: string): Promise<GuideRow[]> => {
+        const out: GuideRow[] = [];
+        const pageSize = 100;
+        for (let offset = 0; offset < 5000; offset += pageSize) {
+          const res = await client.post<{ list?: GuideRow[]; total?: number }>(
+            '/api/core/chat/inputGuide/list',
+            { appId, offset, pageSize, ...(searchKey ? { searchKey } : {}) },
+            { retries: 2 },
+          );
+          const batch = res?.list ?? [];
+          out.push(...batch);
+          if (batch.length < pageSize) break;
+          if (typeof res?.total === 'number' && out.length >= res.total) break;
+        }
+        return out;
+      };
+
+      const collectDesiredTexts = (): string[] => {
+        const list: string[] = [];
+        const seen = new Set<string>();
+        const push = (raw: unknown) => {
+          const s = typeof raw === 'string' ? raw.trim() : '';
+          if (s && !seen.has(s)) {
+            seen.add(s);
+            list.push(s);
+          }
+        };
+        if (flags.file) {
+          if (!fs.existsSync(flags.file)) {
+            throw cliError('file_not_found', { message: `词库文件不存在：${flags.file}` });
+          }
+          const content = fs.readFileSync(flags.file, 'utf8').trim();
+          if (content.startsWith('[')) {
+            try {
+              const arr = JSON.parse(content);
+              if (Array.isArray(arr)) {
+                for (const item of arr) {
+                  if (typeof item === 'string') push(item);
+                  else if (item && typeof item === 'object' && typeof (item as { text?: unknown }).text === 'string') {
+                    push((item as { text: string }).text);
+                  }
+                }
+              }
+            } catch (e) {
+              throw cliError('bad_usage', { message: `词库 JSON 解析失败：${(e as Error).message}` });
+            }
+          } else {
+            for (const line of content.split(/\r?\n/)) {
+              const t = line.trim();
+              if (t && !t.startsWith('#')) push(t);
+            }
+          }
+        }
+        for (const t of flags.text ?? []) push(t);
+        return list;
+      };
+
+      if (action === 'ls' || action === 'list') {
+        const items = await fetchAllGuides(flags.search);
+        return {
+          ok: true,
+          appId,
+          total: items.length,
+          items: items.map((x) => ({ id: x._id, text: x.text })),
+        };
+      }
+
+      if (action === 'add') {
+        const desired = collectDesiredTexts();
+        if (desired.length === 0) {
+          throw cliError('missing_argument', {
+            message: '请通过 --file <词库文件> 或 --text "词条" 提供要添加的引导词',
+          });
+        }
+        const existing = await fetchAllGuides();
+        const existingSet = new Set(existing.map((x) => x.text));
+        const toAdd = desired.filter((t) => !existingSet.has(t));
+        if (toAdd.length > 0) {
+          await client.post('/api/core/chat/inputGuide/create', { appId, textList: toAdd });
+        }
+        return {
+          ok: true,
+          appId,
+          addedCount: toAdd.length,
+          skippedCount: desired.length - toAdd.length,
+          total: existing.length + toAdd.length,
+        };
+      }
+
+      if (action === 'sync') {
+        const desired = collectDesiredTexts();
+        const desiredSet = new Set(desired);
+        const existing = await fetchAllGuides();
+        const existingSet = new Set(existing.map((x) => x.text));
+
+        const toRemoveIds = existing.filter((x) => !desiredSet.has(x.text)).map((x) => x._id);
+        const toAdd = desired.filter((t) => !existingSet.has(t));
+
+        if (toRemoveIds.length > 0) {
+          await client.post('/api/core/chat/inputGuide/delete', { appId, dataIdList: toRemoveIds });
+        }
+        if (toAdd.length > 0) {
+          await client.post('/api/core/chat/inputGuide/create', { appId, textList: toAdd });
+        }
+        return {
+          ok: true,
+          appId,
+          addedCount: toAdd.length,
+          removedCount: toRemoveIds.length,
+          keptCount: existing.length - toRemoveIds.length,
+          total: desired.length,
+        };
+      }
+
+      if (action === 'clear') {
+        const existing = await fetchAllGuides();
+        if (!flags.confirm) {
+          return {
+            ok: true,
+            dryRun: true,
+            appId,
+            wouldDeleteCount: existing.length,
+            next: `fastgpt wf guide clear ${appId} --confirm`,
+          };
+        }
+        if (existing.length > 0) {
+          await client.post('/api/core/chat/inputGuide/delete', {
+            appId,
+            dataIdList: existing.map((x) => x._id),
+          });
+        }
+        return { ok: true, appId, deletedCount: existing.length };
+      }
+
+      throw cliError('bad_usage', {
+        message: `未知操作：wf guide ${action}`,
+        hint: '可用操作：ls | add | sync | clear',
+        nextCommand: 'fastgpt describe wf guide',
       });
     },
   });

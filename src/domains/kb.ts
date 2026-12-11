@@ -1289,7 +1289,7 @@ export function registerKbDomain(): void {
   defineCommand({
     name: 'kb search',
     domain: 'kb',
-    summary: '知识库召回检索测试',
+    summary: '知识库召回检索测试（支持 --search-mode / --rerank / --tag-filter 并回显细粒度分数）',
     positionals: [
       { name: 'kbId', required: true, desc: '知识库 ID' },
       { name: 'query', required: true, desc: '检索查询词' },
@@ -1297,17 +1297,95 @@ export function registerKbDomain(): void {
     flags: z.object({
       limit: z.number().default(1500).describe('召回字符上限'),
       similarity: z.number().default(0.4).describe('最低相似度 (0~1)'),
+      'search-mode': z
+        .enum(['embedding', 'fullTextRecall', 'mixedRecall'])
+        .optional()
+        .describe('A70：检索模式（embedding | fullTextRecall | mixedRecall）'),
+      rerank: z.boolean().default(false).describe('A70：是否开启结果重排（usingReRank）'),
+      'tag-filter': z
+        .string()
+        .optional()
+        .describe('A70：结构化标签过滤 JSON（collectionFilterMatch，如 {"open":true,"conditions":[...]}）'),
+      raw: z.boolean().default(false).describe('返回原始未裁剪的命中对象数组'),
     }),
+    examples: [
+      'fastgpt kb search <kbId> "报销流程"',
+      'fastgpt kb search <kbId> "麦普恩报价" --search-mode mixedRecall --rerank',
+      'fastgpt kb search <kbId> "合同" --tag-filter \'{"open":true,"conditions":[{"field":"tag","tag":"default_tag","tagType":"array","op":"$contains","value":["张三"]}]}\'',
+    ],
     async run({ args, flags, global }) {
       const acc = resolveAccount(global.account);
       const client = new FastGPTClient(acc.home);
-      const res = await client.post<{ list?: Array<Record<string, unknown>> }>('/api/core/dataset/searchTest', {
+
+      let tagFilter: Record<string, unknown> | undefined;
+      let tagFilterWarning: string | undefined;
+      if (flags['tag-filter']) {
+        try {
+          const parsed = JSON.parse(flags['tag-filter']);
+          if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+            throw new Error('必须为 JSON 对象');
+          }
+          tagFilter = parsed as Record<string, unknown>;
+        } catch (e) {
+          throw cliError('bad_usage', {
+            message: `--tag-filter JSON 解析失败：${(e as Error).message}`,
+            hint: '示例：--tag-filter \'{"open":true,"conditions":[{"field":"tag","tag":"default_tag","tagType":"array","op":"$contains","value":["成员A"]}]}\'',
+          });
+        }
+        const conds = Array.isArray(tagFilter.conditions) ? (tagFilter.conditions as Array<Record<string, unknown>>) : [];
+        if (conds.some((c) => c?.tagType === 'array' && c?.op === '$in')) {
+          tagFilterWarning = '检测到 array 类型标签使用了 op="$in"，多值/多人共享文档可能漏召回，建议改为 "$contains" (A66)';
+        }
+      }
+
+      const res = await client.post<{
+        list?: Array<Record<string, unknown>>;
+        duration?: string;
+        searchMode?: string;
+        usingReRank?: boolean;
+      }>('/api/core/dataset/searchTest', {
         datasetId: String(args.kbId),
         text: String(args.query),
         limit: flags.limit,
         similarity: flags.similarity,
+        ...(flags['search-mode'] ? { searchMode: flags['search-mode'] } : {}),
+        ...(flags.rerank ? { usingReRank: true } : {}),
+        ...(tagFilter ? { collectionFilterMatch: tagFilter } : {}),
       });
-      return { ok: true, kbId: String(args.kbId), count: res?.list?.length ?? 0, hits: res?.list ?? [] };
+      const rawList = res?.list ?? [];
+      const hits = flags.raw
+        ? rawList
+        : rawList.map((h) => {
+            const scoreArr = Array.isArray(h.score)
+              ? (h.score as Array<{ type?: string; value?: number; index?: number }>)
+              : [];
+            const scores: Record<string, number> = {};
+            for (const s of scoreArr) {
+              if (typeof s?.type === 'string' && typeof s?.value === 'number') {
+                scores[s.type] = s.value;
+              }
+            }
+            return {
+              id: h.id ?? h._id,
+              collectionId: h.collectionId,
+              sourceName: h.sourceName,
+              ...(Object.keys(scores).length > 0 ? { scores } : {}),
+              score: h.score,
+              q: h.q,
+              ...(h.a ? { a: h.a } : {}),
+              ...(h.chunkIndex !== undefined ? { chunkIndex: h.chunkIndex } : {}),
+            };
+          });
+      return {
+        ok: true,
+        kbId: String(args.kbId),
+        searchMode: res?.searchMode ?? flags['search-mode'] ?? 'embedding',
+        usingReRank: res?.usingReRank ?? flags.rerank,
+        ...(res?.duration ? { duration: res.duration } : {}),
+        ...(tagFilterWarning ? { warning: tagFilterWarning } : {}),
+        count: hits.length,
+        hits,
+      };
     },
   });
 }

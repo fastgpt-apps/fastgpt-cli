@@ -8,7 +8,7 @@ import { fileURLToPath } from 'node:url';
 import { extractGlobalArgs, parseCommandArgs } from './core/args.ts';
 import { bindPositionals, registry } from './core/command.ts';
 import { CliError, cliError, suggestClosest } from './core/errors.ts';
-import { emitJson } from './core/output.ts';
+import { emitJson, flushStdout } from './core/output.ts';
 import { buildCommandDescribe, buildDomainHelp, buildRootHelp } from './core/schema-gen.ts';
 import { resolveAccount } from './infra/account.ts';
 import { BlockerStore } from './infra/blocker.ts';
@@ -164,5 +164,6 @@ function isDirectEntry(): boolean {
 
 if (isDirectEntry()) {
   const code = await runCli(process.argv.slice(2));
+  await flushStdout();
   process.exit(code);
 }

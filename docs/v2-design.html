@@ -230,7 +230,7 @@
       <a href="#loops">2. 四大核心闭环</a>
       <a href="#modules">3. 模块文件地图</a>
       <a href="#dsl">4. 4.18 DSL 安全网</a>
-      <a href="#commands">5. 47 命令交互账本</a>
+      <a href="#commands">5. 49 命令交互账本</a>
       <a href="#runtime">6. 协议与双运行时</a>
     </div>
   </div>
@@ -242,20 +242,20 @@
   <section class="hero">
     <h1>fastgpt-cli v2.0.0 真实系统架构图谱</h1>
     <p class="sub">
-      与当前主分支代码（<code>main</code>）100% 同步。以 <b>TypeScript + Zod 单一事实来源</b> 为内核，兼顾 <b>Bun 单文件二进制</b> 与 <b>Node.js 18+ 零依赖入口</b> 双运行时分发；通过 <b>主管道派生原子子命令</b>、<b>三类工具（工作流/MCP/HTTP）统一水合与单测</b>、<b>应用/知识库目录归档防呆</b> 以及 <b>失败并发静默双诊（log-check + ui-check）</b>，让开发者与 AI Agent 用最小上下文完成 FastGPT 4.18 全链路交付。
+      与当前主分支代码（<code>main</code>）100% 同步。以 <b>TypeScript + Zod 单一事实来源</b> 为内核，兼顾 <b>Bun 单文件二进制</b> 与 <b>Node.js 18+ 零依赖入口</b> 双运行时分发；通过 <b>主管道派生原子子命令</b>、<b>三类工具（工作流/MCP/HTTP）统一水合与单测</b>、<b>免登录分享与输入引导词库管理</b> 以及 <b>失败并发静默双诊（log-check + ui-check）</b>，让开发者与 AI Agent 用最小上下文完成 FastGPT 4.18 全链路交付。
     </p>
     <div class="badges">
-      <span class="badge ok">版本状态: <b>v2.0.0 · 58/58 单测 (493 断言) · 4.18 真机全绿</b></span>
-      <span class="badge">代码规模: <b>29 个 TS 模块 / 12,565 行</b></span>
-      <span class="badge">命令体系: <b>5 域 + 元自省 = 47 公开命令 (+1 隐藏 dev)</b></span>
+      <span class="badge ok">版本状态: <b>v2.0.0 · 72/72 单测 (715 断言) · 4.18 真机全绿</b></span>
+      <span class="badge">代码规模: <b>30 个 TS 模块 / 15,358 行</b></span>
+      <span class="badge">命令体系: <b>5 域 + 元自省 = 49 公开命令 (+1 隐藏 dev)</b></span>
       <span class="badge">双运行时: <b>Bun 单二进制 + Node 18+ bin/fastgpt.mjs</b></span>
       <span class="badge">v1 归档: <b>Git Tag v0.4.2-v1</b></span>
     </div>
 
     <div class="kpis">
       <div class="kpi">
-        <div class="v"><span class="accent-c">47</span> + 1</div>
-        <div class="k">公开命令（4 元自省 + 5 域 43 条）+ 隐藏 dev calibrate</div>
+        <div class="v"><span class="accent-c">49</span> + 1</div>
+        <div class="k">公开命令（4 元自省 + 5 域 45 条）+ 隐藏 dev calibrate</div>
       </div>
       <div class="kpi">
         <div class="v"><span class="accent">36 / 36</span></div>
@@ -266,15 +266,15 @@
         <div class="k">工作流 plugin / MCP toolSet / HTTP httpToolSet 统一单测</div>
       </div>
       <div class="kpi">
-        <div class="v"><span class="accent-c">1.8 KB</span></div>
-        <div class="k">SKILL.md 常驻上下文（1,873 B，严格 &lt; 2KB 门禁）</div>
+        <div class="v"><span class="accent-c">&lt; 2 KB</span></div>
+        <div class="k">SKILL.md 常驻上下文（严格 &lt; 2KB 门禁）</div>
       </div>
       <div class="kpi">
-        <div class="v"><span class="accent">58 / 58</span></div>
-        <div class="k">自动化测试全绿（含 Node 入口真实进程回归）</div>
+        <div class="v"><span class="accent">72 / 72</span></div>
+        <div class="k">自动化测试全绿（含 Node 入口真实进程与管道回归）</div>
       </div>
       <div class="kpi">
-        <div class="v"><span class="accent-c">29 文件</span></div>
+        <div class="v"><span class="accent-c">30 文件</span></div>
         <div class="k">清晰五层分层：entry → core → domains → dsl → infra</div>
       </div>
     </div>
@@ -668,7 +668,7 @@
   </div>
 
   <!-- 03. 模块文件地图 -->
-  <h2 id="modules"><span class="n">03</span>代码模块地图（<code>src/</code> 全部 29 个文件职责索引）</h2>
+  <h2 id="modules"><span class="n">03</span>代码模块地图（<code>src/</code> 全部 30 个文件职责索引）</h2>
   <p>想改任何功能或定位问题，按下面 5 组模块目录 1 秒找到对应文件：</p>
 
   <div class="grid" style="margin-top:14px">
@@ -705,14 +705,14 @@
     </div>
 
     <div class="mod-group">
-      <div class="mod-head"><span class="tag" style="background:var(--green)">L5</span><span class="nm">基础设施层（src/infra/）</span><span class="stat">13 文件 · 3,426 行</span></div>
+      <div class="mod-head"><span class="tag" style="background:var(--green)">L5</span><span class="nm">基础设施层（src/infra/）</span><span class="stat">14 文件 · 4,457 行</span></div>
       <div class="mod-list">
         <div class="mod-item"><div class="mh"><span class="mf">infra/tools.ts</span><span class="ml">739 行</span></div><div class="md">三类工具核心模块：<code>parseToolRef</code>、<code>headerSecret</code>、OpenAPI 解析、<code>getPreviewNode</code> 水合、MCP/HTTP 工具集创建更新。</div></div>
-        <div class="mod-item"><div class="mh"><span class="mf">infra/folders.ts</span><span class="ml">318 行</span></div><div class="md">应用/知识库共享文件夹引擎：路径/ID 解析、BFS 全量目录树、<code>folder</code> vs <code>toolFolder</code> 前置防错放校验、防自嵌套成环与官方图标默认补全。</div></div>
-        <div class="mod-item"><div class="mh"><span class="mf">infra/ui-check.ts · browser.ts</span><span class="ml">620 行</span></div><div class="md">唯一无头 Chrome CDP 引擎 + 画布指纹缓存 + 稳定等待 + 四路精准抓错（红字/红框/校验文案/invalid，独立灰字提示）。</div></div>
+        <div class="mod-item"><div class="mh"><span class="mf">infra/share.ts · folders.ts</span><span class="ml">707 行</span></div><div class="md">免登录分享（<code>outLink</code> CRUD + 无 Cookie 分享页测试）与应用/知识库共享文件夹引擎（防错放/防成环/官方图标）。</div></div>
+        <div class="mod-item"><div class="mh"><span class="mf">infra/ui-check.ts · browser.ts</span><span class="ml">842 行</span></div><div class="md">唯一无头 Chrome CDP 引擎 + 画布指纹缓存 + 点击「运行」校验 Toast + 四路精准抓错。</div></div>
+        <div class="mod-item"><div class="mh"><span class="mf">infra/model-catalog.ts · dsl-store.ts · dsl-puller.ts</span><span class="ml">970 行</span></div><div class="md">4.18 <code>/api/core/ai/model/catalog</code> 合并拉取（24 位 modelId + 多模态能力）+ <code>chatTest</code> 通道探活 + 账号×版本 DSL 快照同步。</div></div>
         <div class="mod-item"><div class="mh"><span class="mf">infra/auth.ts · account.ts · blocker.ts</span><span class="ml">627 行</span></div><div class="md">账号安全隔离（防路径穿越/延迟建目录/0600 凭据）、密码无回显与扫码两段式登录、阻断文件状态机。</div></div>
-        <div class="mod-item"><div class="mh"><span class="mf">infra/client.ts · net-env.ts</span><span class="ml">363 行</span></div><div class="md">统一 HTTP/Multipart 封装：超时控制、<code>NO_PROXY</code> 旁路、<code>res.text()</code> 纳入 <code>ECONNRESET</code> 瞬态断连重试保护。</div></div>
-        <div class="mod-item"><div class="mh"><span class="mf">infra/dsl-store.ts · dsl-puller.ts · model-catalog.ts · batch.ts</span><span class="ml">759 行</span></div><div class="md">账号×版本 DSL 快照同步、按 base 隔离的 24 位 <code>modelId</code> 缓存，以及单进程并发重试批处理与 JSONL 断点续跑。</div></div>
+        <div class="mod-item"><div class="mh"><span class="mf">infra/client.ts · net-env.ts · batch.ts</span><span class="ml">574 行</span></div><div class="md">统一 HTTP/Multipart 封装（<code>NO_PROXY</code> + <code>ECONNRESET</code> 重试）与单进程并发重试批处理（JSONL 断点续跑）。</div></div>
       </div>
     </div>
   </div>
@@ -748,8 +748,8 @@
     </tbody>
   </table>
 
-  <!-- 05. 47 命令交互式全景账本 -->
-  <h2 id="commands"><span class="n">05</span>真实 47 命令交互式 Schema 账本（100% 与源码对齐）</h2>
+  <!-- 05. 49 命令交互式全景账本 -->
+  <h2 id="commands"><span class="n">05</span>真实 49 命令交互式 Schema 账本（100% 与源码对齐）</h2>
   <p>已剔除早期蓝图里所有未落地命令，完整覆盖当前 5 域 + 元自省 + 隐藏维护域。点击展开查看精确入参、底层 API 与设计亮点：</p>
 
   <div class="toolbar">
@@ -847,7 +847,7 @@
 
   <div class="footer">
     <span>fastgpt-cli v2.0.0 Architecture Atlas · Synced with main</span>
-    <span>29 TS Modules · 47 Public Commands · 36 Nodes · 3 Tool Types · Dual Runtime (Bun + Node 18+)</span>
+    <span>30 TS Modules · 49 Public Commands · 36 Nodes · 3 Tool Types · Dual Runtime (Bun + Node 18+)</span>
   </div>
 
 </div>
@@ -1168,11 +1168,13 @@ const COMMANDS = [
   },
   {
     domain: 'wf',
-    name: 'wf mkdir / wf mv / wf ls / wf schedule / wf ver / wf get / wf rm',
+    name: 'wf share / wf guide / wf mkdir / wf mv / wf ls / wf schedule / wf ver / wf get / wf rm',
     badge: 'wf',
-    summary: '应用/工具文件夹创建与批量移动（前置类型防呆）、目录拆分列表、云端定时触发器、版本对比回滚与去噪导出',
-    apis: ['/api/core/app/create', '/api/core/app/update', '/api/core/app/listV2', '/api/core/app/detail', '/api/core/app/version/*', '/api/core/app/del'],
+    summary: '免登录分享链接 CRUD、输入引导词汇表幂等同步、应用/工具文件夹创建与批量移动、云端定时、版本回滚与去噪导出',
+    apis: ['/api/support/outLink/*', '/api/core/chat/inputGuide/*', '/api/core/app/create', '/api/core/app/update', '/api/core/app/listV2', '/api/core/app/version/*'],
     req: `{
+  "wf share":    { "pos": ["ls|create|update|rm", "appId|shareId"], "--name": "str", "--hook-url": "url", "--allow-anonymous": "true|false", "--confirm": "bool" },
+  "wf guide":    { "pos": ["ls|add|sync|clear", "appId"], "--file": "txt|json", "--text": "str[]", "--confirm": "bool" },
   "wf mkdir":    { "pos": ["name"], "--type": "folder|toolFolder", "--parent": "路径|folderId|/", "--avatar": "/imgs/files/folder.svg" },
   "wf mv":       { "pos": ["appId?"], "--ids": "a,b", "--ids-file": "txt", "--to": "路径|folderId|/", "--dry-run": "bool" },
   "wf ls":       { "--all": "bool", "--parent": "路径|folderId|/", "--search": "str", "--type": "simple|advanced|plugin|toolSet|httpToolSet|folder|toolFolder", "--limit": "50" },
@@ -1181,8 +1183,8 @@ const COMMANDS = [
   "wf get":      { "pos": ["appId"], "--raw": "bool", "--out": "file.json" },
   "wf rm":       { "pos": ["appId"], "--confirm": "bool (强制防误删)" }
 }`,
-    res: `{ "ok": true, "to": { "id": "6b18...", "path": "生产使用", "type": "folder" }, "movedCount": 2, "moved": [{ "id": "...", "fromPath": "合同助手", "toPath": "生产使用/合同助手" }] }`,
-    v2: 'wf ls 明确分离 apps / folders 与完整 items；wf mkdir 默认补 /imgs/files/folder.svg；wf mv 前置拦截普通应用与 toolFolder 跨类型错放与成环。'
+    res: `{ "ok": true, "appId": "6b1b...", "shareId": "ecbO...", "allowAnonymous": true, "hookUrl": "https://auth.example.com" }`,
+    v2: 'wf share 自动规范化 hookUrl 并在 hookUrl+allowAnonymous=false 时告警；wf guide sync 幂等增删输入引导词库；wf ls 分离 apps/folders/items。'
   },
   {
     domain: 'run',
@@ -1191,7 +1193,7 @@ const COMMANDS = [
     summary: '单次对话（含失败并发静默双诊）、单进程并发批处理与断点续跑、本地文件免隧道直传、日志失败分级与轨迹下钻',
     apis: ['/api/v1/chat/completions', '/api/common/file/upload', '/api/core/app/logs/list', '/api/core/chat/record/getRecords_v2', '/api/core/chat/record/getResData'],
     req: `{
-  "run":        { "pos": ["appId"], "-q": "str", "--vars": "JSON", "--file": "url|path[]", "--file-local": "path[]", "--trace": "bool", "--no-log-check": "bool", "--no-ui-check": "bool", "--timeout": "300" },
+  "run":        { "pos": ["appId?"], "--share": "shareId(免登录)", "--auth-token": "str", "--init-only": "bool", "--auto-key": "bool", "-q": "str", "--vars": "JSON", "--file-local": "path[]", "--trace": "bool", "--timeout": "300" },
   "run batch":  { "pos": ["appId"], "--ids-file": "txt", "--input": "jsonl", "--var-key": "docId", "-q": "模板 {{id}}", "--parallel": "5", "--retry": "2", "--out": "res.jsonl", "--resume": "bool" },
   "run upload": { "pos": ["appId", "filePath"], "--chat-id": "str?" },
   "run logs":   { "pos": ["appId"], "--days": "7", "--size": "20", "--outcome": "ok|empty_failed|partial_with_error", "--trace": "bool" },
@@ -1236,7 +1238,7 @@ const COMMANDS = [
   "kb update": { "pos": ["kbId"], "--name": "str", "--intro": "str" },
   "kb rm":     { "pos": ["kbId"], "--confirm": "bool (防误删整库)" },
   "kb doc":    { "pos": ["ls|data|retrain|sync|rm", "kbId|docId"], "--search": "str", "--tag": "K=V" },
-  "kb search": { "pos": ["kbId", "query"], "--limit": "num", "--similarity": "num" }
+  "kb search": { "pos": ["kbId", "query"], "--search-mode": "embedding|fullTextRecall|mixedRecall", "--rerank": "bool", "--tag-filter": "JSON", "--limit": "num", "--similarity": "num" }
 }`,
     res: `{ "ok": true, "total": 9, "folderCount": 3, "datasets": [{ "id": "6b05...", "name": "研发知识库", "path": "生产使用/研发知识库" }] }`,
     v2: 'kb mkdir / kb create --type folder 自动补齐必填 intro 与官方图标；彻底拆分 kb doc rm（删单篇文档）与 kb rm --confirm（删整库）。'
